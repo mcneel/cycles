@@ -211,8 +211,9 @@ Start `src4/bin/Debug/Rhino.exe`. `RhinoCycles_ListDevices` prints the Cycles
 version, the path and date of the `ccycles.dll` in use, the payload manifest
 (configuration, source commit, kernel counts) and the devices.
 
-- *"Error Loading RhinoCore.dll" on a fresh `bin`*: `csycles.csproj` copies RhinoCore's
-  OpenImageIO runtime DLLs from `big_libs` into `bin/<Config>`. Build the solution.
+- *"Error Loading RhinoCore.dll" on a fresh `bin`*: RhinoCore needs `OpenImageIORH` and
+  `OpenImageIO_UtilRH` (`_d` in Debug), which the `OpenImageIO_Rhino` project in
+  `Rhino.sln` builds into `bin/<Config>`. Build the solution.
 - *A `bin/Release` Rhino (Release, ReleaseDebuggable) has no RhinoCycles*: it runs
   under the `<version>-WIP-Developer-Release-trunk` settings scheme, and bootstrap
   registers plug-ins only under `...-Developer-Debug-trunk`
