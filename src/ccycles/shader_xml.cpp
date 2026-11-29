@@ -21,6 +21,8 @@ limitations under the License.
 
 #include "internal_types.h"
 
+#include <unordered_map>
+
 #ifdef WITH_PUGIXML
 #  include "graph/node_xml.h"
 #endif
@@ -49,6 +51,23 @@ static ccl::ShaderInput *find_input(ccl::ShaderNode *node, const std::string &na
 	return nullptr;
 }
 
+/* The types a convert node turns into one another and the SVM compiler has room for.
+ * convert_float_to_string exists, but the compiler sizes no string. */
+static bool is_convertible(const ccl::SocketType::Type type)
+{
+	switch (type) {
+		case ccl::SocketType::FLOAT:
+		case ccl::SocketType::INT:
+		case ccl::SocketType::COLOR:
+		case ccl::SocketType::VECTOR:
+		case ccl::SocketType::POINT:
+		case ccl::SocketType::NORMAL:
+			return true;
+		default:
+			return false;
+	}
+}
+
 /* ShaderGraph::connect turns one type into another with a registered convert node, and
  * anything into a closure with an emission. For a pair with no convert node, such as a value
  * into a boolean, it would build one from a null type and crash. */
@@ -62,6 +81,10 @@ static bool can_connect(const ccl::ShaderOutput *output, const ccl::ShaderInput 
 
 	/* convert_closure_to_* exist, but ShaderGraph::connect leaves such a link out. */
 	if (from == ccl::SocketType::CLOSURE) {
+		return false;
+	}
+
+	if (!is_convertible(from) || !is_convertible(to)) {
 		return false;
 	}
 
@@ -93,6 +116,68 @@ static bool takes_from(ccl::ShaderNode *node, const ccl::ShaderNode *target)
 	}
 	return false;
 }
+
+/* The most nodes linked one after another, counted without recursion. Cycles walks a chain
+ * recursively, so a long one overflows the stack. */
+static int longest_chain(ccl::ShaderGraph &graph)
+{
+	std::unordered_map<const ccl::ShaderNode *, int> length;
+	int longest = 0;
+	for (ccl::ShaderNode *start : graph.nodes) {
+		std::vector<std::pair<ccl::ShaderNode *, bool>> pending = {{start, false}};
+		while (!pending.empty()) {
+			const auto [node, inputs_done] = pending.back();
+			pending.pop_back();
+			if (length.count(node) != 0) {
+				continue;
+			}
+
+			if (!inputs_done) {
+				pending.push_back({node, true});
+				for (ccl::ShaderInput *in : node->inputs) {
+					if (in->link != nullptr && length.count(in->link->parent) == 0) {
+						pending.push_back({in->link->parent, false});
+					}
+				}
+				continue;
+			}
+
+			int here = 1;
+			for (ccl::ShaderInput *in : node->inputs) {
+				if (in->link != nullptr) {
+					const auto it = length.find(in->link->parent);
+					if (it != length.end()) {
+						here = std::max(here, it->second + 1);
+					}
+				}
+			}
+			length[node] = here;
+			longest = std::max(longest, here);
+		}
+	}
+	return longest;
+}
+
+/* The biggest graph read: more nodes make connecting slow, a longer chain overflows the stack.
+ * Measured on Windows with 1 MB thread stacks: a chain of 10,000 math nodes rendered and
+ * 12,000 overflowed in the SVM compiler. macOS gives threads 512 KB. */
+static const int max_graph_nodes = 5000;
+static const int max_graph_chain = 1000;
+
+/* Inputs the kernel loops over for every shading point, and the most Rhino's own UI allows. */
+struct LoopCount {
+	const char *node;
+	const char *input;
+	int most;
+};
+
+static const LoopCount loop_counts[] = {
+	{"rhino_noise_texture", "octave_count", 10},
+	{"rhino_fbm_texture", "max_octaves", 20},
+	{"rhino_perlin_marble_texture", "levels", 10},
+	{"ambient_occlusion", "samples", 128},
+	{"bevel", "samples", 128},
+};
 
 /* Why xml_read_node would leave an attribute's value out, or nothing if it reads it. */
 static std::string unread_value(const ccl::SocketType &socket, const char *value)
@@ -191,6 +276,7 @@ static bool shader_graph_from_xml(ccl::Shader *shader, const char *xml, std::str
 	reader.node_map[ustring("output")] = graph->output();
 
 	int elements = 0;
+	int nodes = 0;
 	for (ccl::xml_node node = body.first_child(); node; node = node.next_sibling()) {
 		if (node.type() != PUGIXML_NAMESPACE::node_element) {
 			continue;
@@ -285,6 +371,11 @@ static bool shader_graph_from_xml(ccl::Shader *shader, const char *xml, std::str
 			problem(ccl::string_printf("two nodes are named '%s', so connects after the second use it", name.c_str()));
 		}
 
+		if (++nodes > max_graph_nodes) {
+			problem(ccl::string_printf("the graph has more than %d nodes, the most Rhino renders", max_graph_nodes));
+			return false;
+		}
+
 		ccl::ShaderNode *snode = graph->create_node(node_type);
 
 		/* Rhino's UV map name, as cycles_add_shader_node sets it; XML attributes override it. */
@@ -330,10 +421,28 @@ static bool shader_graph_from_xml(ccl::Shader *shader, const char *xml, std::str
 				dots->dots_tree_node_count = 0;
 			}
 		}
+
+		for (const LoopCount &count : loop_counts) {
+			if (node_name != count.node) {
+				continue;
+			}
+			const ccl::SocketType *socket = snode->type->find_input(ustring(count.input));
+			if (socket != nullptr && snode->get_int(*socket) > count.most) {
+				problem(ccl::string_printf("%s input '%s': %d is more than %d, so it renders with %d",
+				                           node.name(), count.input, snode->get_int(*socket), count.most, count.most));
+				snode->set(*socket, count.most);
+			}
+		}
 	}
 
 	if (elements == 0) {
 		problem("the XML has no elements, so the graph is empty");
+	}
+
+	const int chain = longest_chain(*graph);
+	if (chain > max_graph_chain) {
+		problem(ccl::string_printf("the graph links %d nodes in a row, and Rhino renders chains of up to %d", chain, max_graph_chain));
+		return false;
 	}
 
 	shader->set_graph(std::move(graph));
