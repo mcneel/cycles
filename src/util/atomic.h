@@ -7,6 +7,7 @@
 #ifndef __KERNEL_GPU__
 
 /* ALB 2026.11.27 RH-100740 Uses compiler intrinsics instead of Blender's GPL atomic_ops.h. */
+#  include <cassert>
 #  include <cstddef>
 #  include <cstdint>
 #  include <cstring>
