@@ -280,6 +280,9 @@ class device_memory {
   void device_copy_from(size_t y, size_t w, size_t h, size_t elem);
   void device_zero();
 
+  /* Free host and device memory together, when the host data is not needed anymore. */
+  void host_and_device_free();
+
   bool device_is_cpu();
 
   device_ptr original_device_ptr;
@@ -378,8 +381,7 @@ template<typename T> class device_vector : public device_memory {
     size_t new_size = size(width, height, depth);
 
     if (new_size != data_size) {
-      device_free();
-      host_free();
+      host_and_device_free();
       host_pointer = host_alloc(sizeof(T) * new_size);
       modified = true;
       assert(device_pointer == 0);
@@ -407,8 +409,7 @@ template<typename T> class device_vector : public device_memory {
         memcpy((T *)new_ptr, (T *)host_pointer, sizeof(T) * min_size);
       }
 
-      device_free();
-      host_free();
+      host_and_device_free();
       host_pointer = new_ptr;
       assert(device_pointer == 0);
     }
@@ -424,8 +425,7 @@ template<typename T> class device_vector : public device_memory {
   /* Take over data from an existing array. */
   void steal_data(array<T> &from)
   {
-    device_free();
-    host_free();
+    host_and_device_free();
 
     data_size = from.size();
     data_width = 0;
@@ -451,8 +451,7 @@ template<typename T> class device_vector : public device_memory {
   /* Free device and host memory. */
   void free()
   {
-    device_free();
-    host_free();
+    host_and_device_free();
 
     data_size = 0;
     data_width = 0;
