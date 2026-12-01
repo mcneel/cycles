@@ -13,8 +13,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Portions adapted from Cycles src/app/cycles_xml.cpp
-(SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0),
+Portions adapted from Cycles src/app/cycles_xml.cpp,
+Copyright 2011-2022 Blender Foundation, licensed under the Apache License, Version 2.0,
 modified by Robert McNeel and Associates.
 **/
 
