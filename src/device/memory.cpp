@@ -77,6 +77,19 @@ void device_memory::device_free()
   }
 }
 
+void device_memory::host_and_device_free()
+{
+  /* Host memory shared with the device is freed with the device memory. Dropping it first
+   * keeps the device from copying it back to the host just to have it freed. Not on a
+   * multi-device: a CPU sub-device uses host_pointer to tell whether it owns its pointer. */
+  if (host_pointer && host_pointer == shared_pointer && device->info.multi_devices.empty()) {
+    host_pointer = 0;
+  }
+
+  device_free();
+  host_free();
+}
+
 void device_memory::device_copy_to()
 {
   if (host_pointer) {
@@ -199,8 +212,7 @@ device_texture::device_texture(Device *device,
 
 device_texture::~device_texture()
 {
-  device_free();
-  host_free();
+  host_and_device_free();
 }
 
 /* Host memory allocation. */
@@ -209,8 +221,7 @@ void *device_texture::alloc(const size_t width, const size_t height, const size_
   const size_t new_size = size(width, height, depth);
 
   if (new_size != data_size) {
-    device_free();
-    host_free();
+    host_and_device_free();
     host_pointer = host_alloc(data_elements * datatype_size(data_type) * new_size);
     assert(device_pointer == 0);
   }
