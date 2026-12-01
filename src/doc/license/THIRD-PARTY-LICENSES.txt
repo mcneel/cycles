@@ -437,7 +437,7 @@ Fmt 12.1.0 - https://github.com/fmtlib/fmt
 
 Pugixml 1.10 - https://pugixml.org/
     Copyright (c) 2006-2020 Arseny Kapoulkine
-    Ships in: inside OpenImageIO
+    Ships in: inside ccycles and OpenImageIO
 
 Robinmap v1.3.0 - https://github.com/Tessil/robin-map
     Copyright (c) 2017 Thibaut Goetghebuer-Planchon <tessil@gmx.com>

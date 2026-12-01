@@ -12,6 +12,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Portions adapted from Cycles src/app/cycles_xml.cpp
+(SPDX-FileCopyrightText: 2011-2022 Blender Foundation, SPDX-License-Identifier: Apache-2.0),
+modified by Robert McNeel and Associates.
 **/
 
 /* Shader graphs from Cycles' own XML, the shader body app/cycles_xml.cpp reads: one

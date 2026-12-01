@@ -38,7 +38,7 @@ LIBRARIES = {
     "oneAPI Level Zero": "ze_*.dll (Windows)",
     "Expat": "inside OpenColorIO",
     "Fmt": "inside OpenImageIO",
-    "Pugixml": "inside OpenImageIO",
+    "Pugixml": "inside ccycles and OpenImageIO",
     "Robinmap": "inside OpenImageIO (1.4.0 in OpenImageIO_Cycles)",
     "Deflate": "inside OpenEXR and OpenImageIO (1.23 in OpenImageIO_Cycles)",
     "sse2neon": "ccycles (macOS)",
