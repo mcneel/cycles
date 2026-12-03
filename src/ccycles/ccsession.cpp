@@ -673,6 +673,9 @@ CCL_CAPI int CDECL cycles_progress_get_sample(ccl::Session* session_id)
 	CCSession* ccsess = nullptr;
 	ccl::Session* session = nullptr;
 	if (session_find(session_id, &ccsess, &session)) {
+		/* -13 tells the render loops that Cycles stopped on an error. */
+		if (session->progress.get_error())
+			return -13;
 		return session->progress.get_current_sample();
 	}
 	return INT_MIN;
