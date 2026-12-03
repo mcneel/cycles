@@ -31,7 +31,10 @@ CCL_CAPI ccl::SessionParams* CDECL cycles_session_params_create(unsigned int dev
 	ccl::SessionParams* params = new ccl::SessionParams();
 
 	GETDEVICE(params->device, device_id);
-	session_params.insert(params);
+	{
+		ccl::thread_scoped_lock lock(session_mutex);
+		session_params.insert(params);
+	}
 	logger.logit("Created session parameters for device ", device_id);
 
 	return params;
@@ -39,6 +42,7 @@ CCL_CAPI ccl::SessionParams* CDECL cycles_session_params_create(unsigned int dev
 
 CCL_CAPI void CDECL cycles_session_params_set_device(ccl::SessionParams* session_params_id, unsigned int device)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		GETDEVICE((*search)->device, device)
 	}
@@ -46,6 +50,7 @@ CCL_CAPI void CDECL cycles_session_params_set_device(ccl::SessionParams* session
 
 CCL_CAPI void CDECL cycles_session_params_set_background(ccl::SessionParams* session_params_id, unsigned int background)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->background = background != 0;
 	}
@@ -60,6 +65,7 @@ CCL_CAPI void CDECL cycles_session_params_set_experimental(ccl::SessionParams* s
 
 CCL_CAPI void CDECL cycles_session_params_set_samples(ccl::SessionParams* session_params_id, int samples)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->samples = samples;
 	}
@@ -67,6 +73,7 @@ CCL_CAPI void CDECL cycles_session_params_set_samples(ccl::SessionParams* sessio
 
 CCL_CAPI void CDECL cycles_session_params_set_tile_size(ccl::SessionParams* session_params_id, unsigned int tile_size)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->tile_size = tile_size;
 	}
@@ -74,6 +81,7 @@ CCL_CAPI void CDECL cycles_session_params_set_tile_size(ccl::SessionParams* sess
 
 CCL_CAPI void CDECL cycles_session_params_set_threads(ccl::SessionParams* session_params_id, unsigned int threads)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->threads = threads;
 	}
@@ -81,6 +89,7 @@ CCL_CAPI void CDECL cycles_session_params_set_threads(ccl::SessionParams* sessio
 
 CCL_CAPI void CDECL cycles_session_params_set_shadingsystem(ccl::SessionParams* session_params_id, unsigned int shadingsystem)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->shadingsystem = (ccl::ShadingSystem)shadingsystem;
 	}
@@ -88,6 +97,7 @@ CCL_CAPI void CDECL cycles_session_params_set_shadingsystem(ccl::SessionParams* 
 
 CCL_CAPI void CDECL cycles_session_params_set_pixel_size(ccl::SessionParams* session_params_id, unsigned int pixel_size)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->pixel_size = pixel_size;
 	}
@@ -95,6 +105,7 @@ CCL_CAPI void CDECL cycles_session_params_set_pixel_size(ccl::SessionParams* ses
 
 CCL_CAPI void CDECL cycles_session_params_set_use_resolution_divider(ccl::SessionParams* session_params_id, bool use_resolution_divider)
 {
+	ccl::thread_scoped_lock lock(session_mutex);
 	if (auto search = session_params.find(session_params_id); search != session_params.end()) {
 		(*search)->use_resolution_divider = use_resolution_divider;
 	}
