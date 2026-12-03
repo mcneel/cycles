@@ -342,6 +342,7 @@ extern std::vector<ccl::SceneParams*> scene_params;
 extern std::vector<ccl::DeviceInfo> devices;
 extern std::vector<ccl::DeviceInfo> multi_devices;
 extern std::unordered_set<ccl::SessionParams*> session_params;
+extern ccl::thread_mutex session_mutex;
 
 /* rhino procedural data */
 extern ccl::vector<float> ccycles_rhino_perlin_noise_table;

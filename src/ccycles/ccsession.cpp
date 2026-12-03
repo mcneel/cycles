@@ -41,7 +41,8 @@ using namespace ccl;
 /* Hold all created sessions. */
 std::unordered_set<CCSession*> sessions;
 
-static ccl::thread_mutex session_mutex;
+/* Guards sessions and session_params. */
+ccl::thread_mutex session_mutex;
 
 class CyclesRenderCrashException : std::exception
 {
@@ -58,9 +59,9 @@ private:
 /* Find pointers for CCSession and ccl::Session. Return false if either fails. */
 bool session_find(ccl::Session* sid, CCSession** ccsess, ccl::Session** session)
 {
-  auto sidhit = [sid](CCSession* i) { return i->session == sid; };
-  auto found = std::find_if(sessions.cbegin(), sessions.cend(), sidhit);
 	ccl::thread_scoped_lock lock(session_mutex);
+	auto sidhit = [sid](CCSession* i) { return i->session == sid; };
+	auto found = std::find_if(sessions.cbegin(), sessions.cend(), sidhit);
 	if (found != sessions.cend()) {
 		*ccsess = (*found);
 		if(*ccsess!=nullptr) *session = (*ccsess)->session;
@@ -74,7 +75,14 @@ bool session_find(ccl::Session* sid, CCSession** ccsess, ccl::Session** session)
  */
 void _cleanup_sessions()
 {
-	for (CCSession* se : sessions) {
+	std::unordered_set<CCSession*> to_delete;
+	{
+		ccl::thread_scoped_lock lock(session_mutex);
+		to_delete.swap(sessions);
+		session_params.clear();
+	}
+
+	for (CCSession* se : to_delete) {
 		if (se == nullptr) continue;
 
 		{
@@ -85,9 +93,6 @@ void _cleanup_sessions()
 		}
 		delete se;
 	}
-
-	sessions.clear();
-	session_params.clear();
 }
 
 CCSession* CCSession::create(int width, int height, unsigned int buffer_stride) {
@@ -443,9 +448,10 @@ CCL_CAPI ccl::Session* CDECL cycles_session_create(ccl::SessionParams* _session_
 {
 	ccl::thread_scoped_lock lock(session_mutex);
 
-	ccl::SessionParams *params = (*(session_params.find(_session_parameters)));
-	if (params == nullptr)
+	auto params_it = session_params.find(_session_parameters);
+	if (params_it == session_params.end() || *params_it == nullptr)
 		return nullptr;
+	ccl::SessionParams *params = *params_it;
 
 	int csesid{ -1 };
 	int hid{ 0 };
@@ -474,15 +480,18 @@ CCL_CAPI ccl::Session* CDECL cycles_session_create(ccl::SessionParams* _session_
 CCL_CAPI void CDECL cycles_session_destroy(ccl::Session* session_id)
 {
 	CCSession* ccsess = nullptr;
-	ccl::Session* session = nullptr;
-	if (session_find(session_id, &ccsess, &session)) {
-		sessions.erase(ccsess);
-		if (auto search = session_params.find(&ccsess->params); search != session_params.end()) {
-			session_params.erase(*search);
-			delete *search;
-		}
-		delete ccsess;
+	{
+		ccl::thread_scoped_lock lock(session_mutex);
+		auto sidhit = [session_id](CCSession* i) { return i->session == session_id; };
+		auto found = std::find_if(sessions.begin(), sessions.end(), sidhit);
+		if (found == sessions.end())
+			return;
+		ccsess = *found;
+		sessions.erase(found);
 	}
+
+	/* Delete outside the lock: ~Session waits for its render thread. */
+	delete ccsess;
 }
 
 CCL_CAPI void CDECL cycles_session_clear_passes(ccl::Session* session_id)
