@@ -42,7 +42,11 @@ extern "C" {
 
 CCL_CAPI ccl::Shader* CDECL cycles_create_shader(ccl::Session *session)
 {
-	ccl::Shader *shader = session->scene->create_node<ccl::Shader>();
+	ccl::Scene* sce = nullptr;
+	if (!scene_find(session, &sce))
+		return nullptr;
+
+	ccl::Shader *shader = sce->create_node<ccl::Shader>();
 	shader->set_graph(ccl::make_unique<ccl::ShaderGraph>());
 	shader->set_displacement_method(ccl::DisplacementMethod::DISPLACE_TRUE);
 	shader->has_displacement = true;

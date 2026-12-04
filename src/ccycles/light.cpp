@@ -23,11 +23,10 @@ limitations under the License.
 
 void CCyclesLight::flush()
 {
-	if (session == nullptr) {
+	ccl::Scene *scene = nullptr;
+	if (!scene_find(session, &scene)) {
 		return;
 	}
-
-	ccl::Scene *scene = session->scene.get();
 
 	if (light == nullptr) {
 		switch (type) {
@@ -238,7 +237,8 @@ void cycles_light_set_co(ccl::Session *session_id, CCyclesLight *light, float co
 
 void cycles_light_tag_update(ccl::Session *session_id, CCyclesLight *light)
 {
-	if (light->light != nullptr) {
-		light->light->tag_update(session_id->scene.get());
+	ccl::Scene *sce = nullptr;
+	if (light->light != nullptr && scene_find(session_id, &sce)) {
+		light->light->tag_update(sce);
 	}
 }

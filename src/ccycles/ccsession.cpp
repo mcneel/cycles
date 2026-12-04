@@ -60,10 +60,15 @@ bool session_find(ccl::Session* sid, CCSession** ccsess, ccl::Session** session)
 void _cleanup_sessions()
 {
 	std::unordered_set<CCSession*> to_delete;
+	std::unordered_set<ccl::SessionParams*> params_to_delete;
 	{
 		ccl::thread_scoped_lock lock(session_mutex);
 		to_delete.swap(sessions);
-		session_params.clear();
+		params_to_delete.swap(session_params);
+	}
+
+	for (ccl::SessionParams* params : params_to_delete) {
+		delete params;
 	}
 
 	for (CCSession* se : to_delete) {
@@ -426,6 +431,7 @@ CCL_CAPI ccl::Session* CDECL cycles_session_create(ccl::SessionParams* _session_
 
 	// TODO: XXXX these are hardcoded params/sceneparams
 	session->params = params;
+	session->source_params = _session_parameters;
 	session->params.tile_size = 512;
 	session->params.use_auto_tile = false;
 	/* SessionParams::experimental was removed in 5.2. */
@@ -437,8 +443,10 @@ CCL_CAPI ccl::Session* CDECL cycles_session_create(ccl::SessionParams* _session_
 
 	prep_session(session->session, &session->passes, session);
 
-	ccl::thread_scoped_lock lock(session_mutex);
-	sessions.insert(session);
+	{
+		ccl::thread_scoped_lock lock(session_mutex);
+		sessions.insert(session);
+	}
 
 	return session->session;
 }
@@ -446,6 +454,7 @@ CCL_CAPI ccl::Session* CDECL cycles_session_create(ccl::SessionParams* _session_
 CCL_CAPI void CDECL cycles_session_destroy(ccl::Session* session_id)
 {
 	CCSession* ccsess = nullptr;
+	ccl::SessionParams* params = nullptr;
 	{
 		ccl::thread_scoped_lock lock(session_mutex);
 		auto sidhit = [session_id](CCSession* i) { return i->session == session_id; };
@@ -454,23 +463,29 @@ CCL_CAPI void CDECL cycles_session_destroy(ccl::Session* session_id)
 			return;
 		ccsess = *found;
 		sessions.erase(found);
+
+		if (auto params_it = session_params.find(ccsess->source_params); params_it != session_params.end()) {
+			params = *params_it;
+			session_params.erase(params_it);
+		}
 	}
 
 	/* Delete outside the lock: ~Session waits for its render thread. */
 	delete ccsess;
+	delete params;
 }
 
 CCL_CAPI void CDECL cycles_session_add_pass(ccl::Session *session_id, int pass_id)
 {
-	ccl::PassType passtype = (ccl::PassType)pass_id;
-
-	ccl::Pass *pass = session_id->scene->create_node<ccl::Pass>();
-	pass->set_name(ustring(pass_type_as_string(passtype)));
-	pass->set_type(passtype);
-
 	ccl::Session *session = nullptr;
 	CCSession *ccsess = nullptr;
 	if (session_find(session_id, &ccsess, &session)) {
+		ccl::PassType passtype = (ccl::PassType)pass_id;
+
+		ccl::Pass *pass = session->scene->create_node<ccl::Pass>();
+		pass->set_name(ustring(pass_type_as_string(passtype)));
+		pass->set_type(passtype);
+
 		std::unique_ptr<CCyclesPassOutput> outputpass = std::make_unique<CCyclesPassOutput>();
 		outputpass->set_pass_type(passtype);
 
@@ -519,7 +534,11 @@ CCL_CAPI void CDECL cycles_session_cancel(ccl::Session* session_id, const char *
 
 CCL_CAPI void CDECL cycles_session_quickcancel(ccl::Session* sessionPtr)
 {
-	sessionPtr->cancel(true);
+	CCSession* ccsess = nullptr;
+	ccl::Session* session = nullptr;
+	if (session_find(sessionPtr, &ccsess, &session)) {
+		session->cancel(true);
+	}
 }
 
 CCL_CAPI void CDECL cycles_session_start(ccl::Session* session_id)

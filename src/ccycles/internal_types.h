@@ -309,6 +309,8 @@ class CCSession final {
 public:
 	unsigned int id{ 0 };
 	ccl::SessionParams params;
+	/* Parameters this session was created from, freed with the session. */
+	ccl::SessionParams* source_params = nullptr;
 	ccl::SceneParams scene_params;
 	ccl::Session* session = nullptr;
 

@@ -19,7 +19,12 @@ limitations under the License.
 /* Find the ccl::Scene of a session. Return false if it has none. */
 bool scene_find(ccl::Session* sid, ccl::Scene** sce)
 {
-	(*sce) = sid->scene.get();
+	CCSession* ccsess = nullptr;
+	ccl::Session* session = nullptr;
+	(*sce) = nullptr;
+	if (!session_find(sid, &ccsess, &session))
+		return false;
+	(*sce) = session->scene.get();
 	return *sce != nullptr;
 }
 
@@ -59,12 +64,19 @@ CCL_CAPI void CDECL cycles_scene_reset(ccl::Session* session_id)
 
 CCL_CAPI bool CDECL cycles_scene_try_lock(ccl::Session* session)
 {
-	return session->scene->mutex.try_lock();
+	ccl::Scene* sce = nullptr;
+	/* Report success for a destroyed session so callers waiting for the lock don't spin forever. */
+	if (!scene_find(session, &sce))
+		return true;
+	return sce->mutex.try_lock();
 }
 
 CCL_CAPI void CDECL cycles_scene_unlock(ccl::Session* session)
 {
-	session->scene->mutex.unlock();
+	ccl::Scene* sce = nullptr;
+	if (scene_find(session, &sce)) {
+		sce->mutex.unlock();
+	}
 }
 
 #ifdef __cplusplus
