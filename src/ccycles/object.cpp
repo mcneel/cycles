@@ -18,8 +18,8 @@ limitations under the License.
 
 ccl::Object* cycles_scene_add_object(ccl::Session* session_id)
 {
-	ccl::Scene* sce = session_id->scene;
-	if(sce) 
+	ccl::Scene* sce = nullptr;
+	if(scene_find(session_id, &sce)) 
 	{
 		auto ob = sce->create_node<ccl::Object>();
 
@@ -53,11 +53,16 @@ void cycles_scene_object_set_geometry(ccl::Session* session_id, ccl::Object* obj
 	ASSERT(object);
 	ASSERT(geometry);
 
-	ccl::Scene* sce = session_id->scene;
-	if(sce) 
+	ccl::Scene* sce = nullptr;
+	if(scene_find(session_id, &sce))
 	{
+		ccl::Geometry* old_geometry = object->get_geometry();
 		object->set_geometry(geometry);
 		object->tag_update(sce);
+
+		/* Switching an existing object to another mesh doesn't rebuild the BVH on its own. */
+		if (old_geometry && old_geometry != geometry)
+			sce->object_manager->tag_update(sce, ccl::ObjectManager::OBJECT_ADDED);
 
 		sce->light_manager->tag_update(sce, ccl::LightManager::UPDATE_ALL);
 	}
@@ -94,7 +99,10 @@ void cycles_scene_object_set_shader(ccl::Session *session_id,
 {
 	ASSERT(object);
 
-	ccl::Scene* sce = session_id->scene;
+	ccl::Scene* sce = nullptr;
+	if (!scene_find(session_id, &sce))
+		return;
+
 	ccl::Geometry* geometry = object->get_geometry();
 	object->set_shader(shader_id);
 

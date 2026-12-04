@@ -25,8 +25,8 @@ using namespace OIIO;
 
 ccl::Geometry *cycles_scene_add_mesh(ccl::Session *session, ccl::Shader *shader_id)
 {
-	ccl::Scene* sce = session->scene;
-	if(sce)
+	ccl::Scene* sce = nullptr;
+	if(scene_find(session, &sce))
 	{
 		ccl::Geometry* mesh = sce->create_node<ccl::Mesh>();
 
@@ -45,8 +45,8 @@ ccl::Geometry *cycles_scene_add_mesh(ccl::Session *session, ccl::Shader *shader_
 
 void cycles_geometry_set_shader(ccl::Session *session, ccl::Geometry *mesh_id, ccl::Shader *shader_id)
 {
-	ccl::Scene* sce = session->scene;
-	if(sce) {
+	ccl::Scene* sce = nullptr;
+	if(scene_find(session, &sce)) {
 
 		ccl::array<ccl::Node *>& used_shaders = mesh_id->get_used_shaders();
 
