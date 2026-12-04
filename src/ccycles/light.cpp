@@ -18,13 +18,17 @@ limitations under the License.
 
 ccl::Light *cycles_create_light(ccl::Session* session_id, ccl::Shader *light_shader_id)
 {
+	ccl::Scene* sce = nullptr;
+	if (!scene_find(session_id, &sce))
+		return nullptr;
+
 	ccl::Light* l = new ccl::Light();
 	l->set_angle(0.009180f); // use default value as in Blender UI (0.526deg)
 	l->set_shader(light_shader_id);
 	l->set_use_camera(false);
 	l->set_use_glossy(false);
 	l->set_use_transmission(true);
-	session_id->scene->lights.push_back(l);
+	sce->lights.push_back(l);
 	return l;
 }
 
@@ -114,5 +118,8 @@ void cycles_light_set_co(ccl::Session *session_id, ccl::Light *light, float cox,
 
 void cycles_light_tag_update(ccl::Session *session_id, ccl::Light *light)
 {
-	light->tag_update(session_id->scene);
+	ccl::Scene* sce = nullptr;
+	if (scene_find(session_id, &sce)) {
+		light->tag_update(sce);
+	}
 }
