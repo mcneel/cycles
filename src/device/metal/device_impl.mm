@@ -440,15 +440,38 @@ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
 
 void MetalDevice::make_source(MetalPipelineType pso_type, const uint kernel_features)
 {
+  /* The processed source only depends on the PSO type and the injected #defines, so share it
+   * between devices instead of reading and patching the whole kernel source for each new one. */
+  static thread_mutex source_cache_mutex;
+  static std::map<string, string> source_cache;
+  const string source_dir = path_get("source");
+  auto cache_key = [&](const string &defines_md5) {
+    return string_printf("%d:", int(pso_type)) + defines_md5 + ":" + source_dir;
+  };
+
   string &source = this->source[pso_type];
+  const string defines_md5 = preprocess_source(pso_type, kernel_features);
+  {
+    thread_scoped_lock lock(source_cache_mutex);
+    auto it = source_cache.find(cache_key(defines_md5));
+    if (it != source_cache.end()) {
+      source = it->second;
+      global_defines_md5[pso_type] = defines_md5;
+      return;
+    }
+  }
+
   source = "\n#include \"kernel/device/metal/kernel.metal\"\n";
-  source = path_source_replace_includes(source, path_get("source"));
+  source = path_source_replace_includes(source, source_dir);
 
   /* Perform any required specialization on the source.
    * With Metal function constants we can generate a single variant of the kernel source which can
    * be repeatedly respecialized.
    */
   global_defines_md5[pso_type] = preprocess_source(pso_type, kernel_features, &source);
+
+  thread_scoped_lock lock(source_cache_mutex);
+  source_cache[cache_key(global_defines_md5[pso_type])] = source;
 }
 
 bool MetalDevice::load_kernels(const uint _kernel_features)
