@@ -99,6 +99,9 @@ void CCyclesLight::flush()
 	if (ccl::SunLight *sun = dynamic_cast<ccl::SunLight *>(light)) {
 		sun->set_angle(angle);
 	}
+	if (ccl::BackgroundLight *background = dynamic_cast<ccl::BackgroundLight *>(light)) {
+		background->set_map_resolution(map_resolution);
+	}
 
 	/* Placement is the Object transform, the light pointing down local -Z. A zero
 	 * dir (background light) would normalize to NaN and poison the light tree for
@@ -172,6 +175,13 @@ void cycles_light_set_use_mis(ccl::Session *session_id, CCyclesLight *light, uns
 void cycles_light_set_max_bounces(ccl::Session *session_id, CCyclesLight *light, unsigned int max_bounces)
 {
 	light->max_bounces = (int)max_bounces;
+	light->flush();
+}
+
+/* Background light importance map width; 0 = auto. */
+void cycles_light_set_map_resolution(ccl::Session *session_id, CCyclesLight *light, unsigned int map_resolution)
+{
+	light->map_resolution = (int)map_resolution;
 	light->flush();
 }
 

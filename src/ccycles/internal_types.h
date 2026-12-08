@@ -298,6 +298,7 @@ struct CCyclesLight {
 	float sizeu{0.0f};
 	float sizev{0.0f};
 	int max_bounces{0};
+	int map_resolution{0};
 	bool cast_shadow{true};
 	bool use_mis{true};
 
