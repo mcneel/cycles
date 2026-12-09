@@ -610,15 +610,9 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
         for (id<MTLFunctionLog> log in logs) {
           NSLog(@"%@", log);
         }
-        // Close command encoder properly on error. If this isn't done then
-        // switching away from Raytraced will cause a separate Metal related
-        // thread to crash.
-        close_compute_encoder();
       }
       else if (command_buffer.error) {
         metal_device_->set_error(string("CommandBuffer Failed: ") + [kernel_name UTF8String]);
-        // See comment in previous if-block.
-        close_compute_encoder();
       }
     }
   }];
@@ -669,12 +663,13 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
 
 bool MetalDeviceQueue::synchronize()
 {
+  /* Close encoders here, not in the completion handler, which runs on another thread. */
+  close_compute_encoder();
+  close_blit_encoder();
+
   if (has_captured_to_disk_ || metal_device_->have_error()) {
     return false;
   }
-
-  close_compute_encoder();
-  close_blit_encoder();
 
   if (mtlCommandBuffer_) {
     scoped_timer timer;
