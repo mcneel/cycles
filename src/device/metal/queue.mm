@@ -607,8 +607,6 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
       }
       if (!str.empty()) {
         metal_device_->set_error(str);
-        /* Close the encoder on error, or leaving Raytraced crashes another Metal thread. */
-        close_compute_encoder();
       }
     }];
 
@@ -678,12 +676,13 @@ void MetalDeviceQueue::flush_timing_stats()
 bool MetalDeviceQueue::synchronize()
 {
   @autoreleasepool {
+    /* Close encoders here, not in the completion handler, which runs on another thread. */
+    close_compute_encoder();
+    close_blit_encoder();
+
     if (has_captured_to_disk_ || metal_device_->have_error()) {
       return false;
     }
-
-    close_compute_encoder();
-    close_blit_encoder();
 
     if (mtlCommandBuffer_) {
       scoped_timer timer;
