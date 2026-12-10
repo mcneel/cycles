@@ -27,6 +27,12 @@ bool device_hip_init()
     return result;
 
   initialized = true;
+#  ifdef _WIN32
+  /* One hardware queue: with several, a new session can break kernels other sessions run. */
+  if (getenv("GPU_MAX_HW_QUEUES") == nullptr) {
+    _putenv_s("GPU_MAX_HW_QUEUES", "1");
+  }
+#  endif
   int hipew_result = hipewInit(HIPEW_INIT_HIP);
   if (hipew_result == HIPEW_SUCCESS) {
     VLOG_INFO << "HIPEW initialization succeeded";

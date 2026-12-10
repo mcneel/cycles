@@ -59,6 +59,10 @@ bool device_oneapi_init()
   if (getenv("SYCL_DEVICE_TYPE") == nullptr && getenv("CYCLES_ONEAPI_ALL_DEVICES") == nullptr) {
     _putenv_s("SYCL_DEVICE_TYPE", "GPU");
   }
+  /* Concurrent Level Zero calls from several sessions crash the Intel driver. */
+  if (getenv("ZE_SERIALIZE") == nullptr) {
+    _putenv_s("ZE_SERIALIZE", "1");
+  }
 #  elif __linux__
   setenv("SYCL_CACHE_PERSISTENT", "1", false);
   setenv("SYCL_CACHE_THRESHOLD", "0", false);
