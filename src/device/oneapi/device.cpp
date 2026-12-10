@@ -60,6 +60,10 @@ bool device_oneapi_init()
   if (getenv("UR_L0_USE_COPY_ENGINE_FOR_FILL") == nullptr) {
     _putenv_s("UR_L0_USE_COPY_ENGINE_FOR_FILL", "1");
   }
+  /* Concurrent Level Zero calls from several sessions crash the Intel driver. */
+  if (getenv("UR_L0_SERIALIZE") == nullptr) {
+    _putenv_s("UR_L0_SERIALIZE", "1");
+  }
 #  elif __linux__
   setenv("SYCL_CACHE_PERSISTENT", "1", false);
   setenv("SYCL_CACHE_THRESHOLD", "0", false);
