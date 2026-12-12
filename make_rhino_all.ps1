@@ -295,6 +295,8 @@ $kernelDestinations = @(
 
 $cmakeExe = if (Test-Path "C:\Tools\cmake329\bin\cmake.exe") { "C:\Tools\cmake329\bin\cmake.exe" } else { "cmake" }
 $optixRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+# The nested cycles landing branch whose kernels the big_libs payload ships.
+$kernelLandingBranch = "rhino-9.x"
 
 # nvcc stamps the PTX ISA version, and a driver refuses any PTX newer than it knows.
 # 12.2 => ISA 8.2 => back to driver r535. A 12.9 toolkit emits ISA 8.8, which needs r576
@@ -573,6 +575,130 @@ function Assert-OneApiCompiledIn {
     Write-Log "ccycles.dll has oneAPI support."
 }
 
+function Get-NormalizedText {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return ([System.IO.File]::ReadAllText($Path) -replace "`r`n", "`n")
+}
+
+# Wrapper mode keeps the payload's kernels, so the kernel source must be what they were built from.
+function Assert-KernelSourceUnchanged {
+    $payloadSourceDir = Join-Path $dllDest "source"
+    $payloadFiles = @(Get-ChildItem -LiteralPath $payloadSourceDir -Recurse -File -ErrorAction SilentlyContinue)
+    if ($payloadFiles.Count -eq 0) {
+        throw "No kernel source at '$payloadSourceDir' to compare with; build release instead."
+    }
+
+    $nanovdbDir = Join-Path $libRoot "win64_vc15\openvdb\include\nanovdb"
+    $changed = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $payloadFiles) {
+        $relative = $file.FullName.Substring($payloadSourceDir.Length).TrimStart('\')
+        $repoFile = if ($relative -like "nanovdb\*") {
+            Join-Path $nanovdbDir $relative.Substring("nanovdb\".Length)
+        }
+        else {
+            Join-Path $scriptRoot "src\$relative"
+        }
+
+        if (-not (Test-Path -LiteralPath $repoFile)) {
+            [void]$changed.Add("$relative (missing)")
+        }
+        elseif (-not [string]::Equals((Get-NormalizedText -Path $file.FullName), (Get-NormalizedText -Path $repoFile), [System.StringComparison]::Ordinal)) {
+            [void]$changed.Add($relative)
+        }
+    }
+
+    if ($changed.Count -gt 0) {
+        throw ("Kernel source differs from '$payloadSourceDir' in: $($changed -join ', '). " +
+               "The payload's kernels would not match ccycles.dll; build release instead.")
+    }
+    Write-Log "Kernel source matches '$payloadSourceDir' ($($payloadFiles.Count) files)."
+}
+
+# source\ lacks the oneAPI device kernel and the kernel CMake, so hold src\kernel to the landing branch too.
+function Assert-KernelTreeMatchesLanding {
+    $ref = "origin/$kernelLandingBranch"
+    $resolved = & git -C $scriptRoot rev-parse --verify --quiet "$ref^{commit}"
+    if ($LASTEXITCODE -ne 0 -or -not $resolved) {
+        throw "Could not find '$ref' to compare src\kernel with; fetch it, or build release instead."
+    }
+
+    $changed = @(& git -C $scriptRoot diff --name-only $ref -- src/kernel)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git diff against '$ref' failed with code $LASTEXITCODE."
+    }
+    if ($changed.Count -gt 0) {
+        throw ("src\kernel differs from '$ref' in: $($changed -join ', '). " +
+               "The payload's kernels would not match ccycles.dll; build release instead.")
+    }
+    Write-Log "src\kernel matches '$ref'."
+}
+
+function Get-PeImportNames {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x4550) {
+        throw "'$Path' is not a PE file."
+    }
+    $sectionCount = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optionalHeader = $peOffset + 24
+    $sectionTable = $optionalHeader + [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $is64 = ([BitConverter]::ToUInt16($bytes, $optionalHeader) -eq 0x20B)
+    $dataDirectories = $optionalHeader + $(if ($is64) { 112 } else { 96 })
+
+    function ConvertTo-FileOffset([uint32]$Rva) {
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $section = $sectionTable + 40 * $i
+            $va = [BitConverter]::ToUInt32($bytes, $section + 12)
+            $size = [Math]::Max([BitConverter]::ToUInt32($bytes, $section + 8), [BitConverter]::ToUInt32($bytes, $section + 16))
+            if ($Rva -ge $va -and $Rva -lt $va + $size) {
+                return [int]($Rva - $va + [BitConverter]::ToUInt32($bytes, $section + 20))
+            }
+        }
+        throw "RVA $Rva of '$Path' is outside every section."
+    }
+
+    function Read-AsciiZ([int]$Offset) {
+        $end = $Offset
+        while ($bytes[$end] -ne 0) { $end++ }
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $Offset, $end - $Offset)
+    }
+
+    $names = New-Object System.Collections.Generic.List[string]
+    # Import table (directory 1, 20-byte descriptors, name RVA at +12) and
+    # delay-load table (directory 13, 32-byte descriptors, name RVA at +4).
+    foreach ($table in @(@(1, 20, 12), @(13, 32, 4))) {
+        $rva = [BitConverter]::ToUInt32($bytes, $dataDirectories + 8 * $table[0])
+        if ($rva -eq 0) { continue }
+        $descriptor = ConvertTo-FileOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($bytes, $descriptor + $table[2])
+            if ($nameRva -eq 0) { break }
+            [void]$names.Add((Read-AsciiZ (ConvertTo-FileOffset $nameRva)))
+            $descriptor += $table[1]
+        }
+    }
+    return $names
+}
+
+# Without OptiX (CFGMGR32) or oneAPI (sycl) ccycles.dll loads fine and silently drops those GPUs.
+function Assert-GpuBackendImports {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Expected '$Path' to check its imports."
+    }
+    $imports = Get-PeImportNames -Path $Path
+    $missing = @()
+    if (-not ($imports -match '^sycl\d*d?\.dll$')) { $missing += "sycl (oneAPI)" }
+    if (-not ($imports -contains "cfgmgr32.dll")) { $missing += "CFGMGR32 (OptiX)" }
+    if ($missing.Count -gt 0) {
+        throw "'$Path' does not import $($missing -join ' or '); not copying it. Imports: $($imports -join ', ')."
+    }
+    Write-Log "ccycles.dll imports $(($imports -match '^sycl') -join ', ') and CFGMGR32."
+}
+
 function Copy-WrapperOnlyOutputs {
     New-Item -ItemType Directory -Path $dllDest -Force | Out-Null
 
@@ -703,7 +829,7 @@ try {
     Write-Log "VS generator: $vsGenerator"
     Write-Log "MSVC redist dir: $msvcRedistDir"
     if ($isWrapperMode) {
-        Write-Log "Wrapper mode: wrapper-only build (CUDA/OptiX/HIP enabled with no kernel binaries, no oneAPI device, no Docker stage; version info still applied)."
+        Write-Log "Wrapper mode: wrapper-only build (CUDA/OptiX/HIP/oneAPI enabled with no kernel binaries, no Linux libraries, no Docker stage; version info still applied)."
     }
     if ($wrappersConfig) {
         Write-Log "Wrapper override config: $wrappersConfig"
@@ -731,6 +857,13 @@ try {
             Ensure-SvnLib -LibName "linux_x86_64_glibc_228" -SvnLibBaseUrl $svnLibBaseUrl
         }
         Ensure-SvnLib -LibName "win64_vc15" -SvnLibBaseUrl $svnLibBaseUrl
+    }
+
+    if ($isWrapperMode) {
+        Invoke-TimedStage -Name "Check Kernel Source" -Action {
+            Assert-KernelSourceUnchanged
+            Assert-KernelTreeMatchesLanding
+        }
     }
 
     Invoke-TimedStage -Name "Clean Build Folders" -Action {
@@ -861,6 +994,7 @@ try {
 
     Invoke-TimedStage -Name "Copy Build Outputs" -Action {
         Assert-OneApiCompiledIn -Path (Join-Path $installDir "ccycles.dll")
+        Assert-GpuBackendImports -Path (Join-Path $installDir "ccycles.dll")
         if ($isWrapperMode) {
             Copy-WrapperOnlyOutputs
         }
