@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("release", "debug", "release_debuggable", "hybrid", "minimal")]
+    # hybrid = what ships (Release kernels + RelWithDebInfo ccycles.dll/pdb).
+    # wrapper = ccycles.dll/pdb only, all GPU devices on; kernels and kernel sources untouched.
+    [ValidateSet("release", "debug", "release_debuggable", "hybrid", "wrapper")]
     [string]$BuildType = "release",
     [string]$RhinoBranchName
 )
@@ -125,6 +127,8 @@ $kernelDestinations = @(
 
 $cmakeExe = if (Test-Path "C:\Tools\cmake329\bin\cmake.exe") { "C:\Tools\cmake329\bin\cmake.exe" } else { "cmake" }
 $optixRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+# The nested cycles landing branch whose kernels the big_libs payload ships.
+$kernelLandingBranch = "rhino8_cycles35"
 $dpcppRoot = "..\lib\win64_vc15\dpcpp"
 $levelZeroRoot = "..\lib\win64_vc15\level-zero"
 $msvcRedistDir = "C:/Program Files (x86)/Microsoft Visual Studio/2019/Professional/VC/Redist/MSVC/14.29.30133"
@@ -143,12 +147,12 @@ $buildConfig = switch ($buildMode) {
     "release" { "Release" }
     "release_debuggable" { "RelWithDebInfo" }
     "hybrid" { "Release" }
-    "minimal" { "Release" }
+    "wrapper" { "RelWithDebInfo" }
     default { throw "Unsupported build mode '$BuildType'." }
 }
 
-$wrappersConfig = if ($buildMode -eq "hybrid" -or $buildMode -eq "minimal") { "RelWithDebInfo" } else { $null }
-$isMinimalMode = ($buildMode -eq "minimal")
+$wrappersConfig = if ($buildMode -eq "hybrid") { "RelWithDebInfo" } else { $null }
+$isWrapperMode = ($buildMode -eq "wrapper")
 $script:SvnRetryCount = 500
 $script:SvnRetryDelaySeconds = 1
 
@@ -272,16 +276,15 @@ function Remove-DirectorySafe {
 }
 
 function Copy-PrimaryBinaries {
-    $files = @("ccycles.dll")
-    if (-not $isMinimalMode) {
-        $files += @(
-            "cycles_kernel_oneapi_jit.dll",
-            "sycl6.dll",
-            "pi_level_zero.dll",
-            "xptifw.dll",
-            "ze_loader.dll"
-        )
-    }
+    $files = @(
+        "ccycles.dll",
+        "ccycles.pdb",
+        "cycles_kernel_oneapi_jit.dll",
+        "sycl6.dll",
+        "pi_level_zero.dll",
+        "xptifw.dll",
+        "ze_loader.dll"
+    )
 
     foreach ($file in $files) {
         $source = Join-Path $installDir $file
@@ -318,6 +321,164 @@ function Copy-AllOutputs {
 
     Copy-PrimaryBinaries
     Copy-KernelArtifacts
+    Copy-KernelSources
+}
+
+# The payload ships the kernel source for runtime compiles; wrapper mode compares against it.
+function Copy-KernelSources {
+    $installSourceDir = Join-Path $installDir "source"
+    if (-not (Test-Path $installSourceDir)) {
+        Write-Log "WARNING: Missing '$installSourceDir'; kernel sources NOT refreshed."
+        return
+    }
+
+    $sourceDest = Join-Path $dllDest "source"
+    robocopy $installSourceDir $sourceDest /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy of kernel sources to '$sourceDest' failed ($LASTEXITCODE)."
+    }
+    Write-Log "Copied kernel source tree to '$sourceDest'."
+}
+
+function Copy-WrapperOnlyOutputs {
+    New-Item -ItemType Directory -Path $dllDest -Force | Out-Null
+
+    $files = @("ccycles.dll", "ccycles.pdb")
+    foreach ($file in $files) {
+        if (-not (Test-Path (Join-Path $installDir $file))) {
+            throw "Expected wrapper output was not found: '$(Join-Path $installDir $file)'."
+        }
+    }
+
+    foreach ($file in $files) {
+        Copy-Item -LiteralPath (Join-Path $installDir $file) -Destination $dllDest -Force
+        $stamp = (Get-Item -LiteralPath (Join-Path $dllDest $file)).LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+        Write-Log "Copied $file ($stamp)."
+    }
+}
+
+function Get-NormalizedText {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return ([System.IO.File]::ReadAllText($Path) -replace "`r`n", "`n")
+}
+
+# Wrapper mode keeps the payload's kernels, so the kernel source must be what they were built from.
+function Assert-KernelSourceUnchanged {
+    $payloadSourceDir = Join-Path $dllDest "source"
+    $payloadFiles = @(Get-ChildItem -LiteralPath $payloadSourceDir -Recurse -File -ErrorAction SilentlyContinue)
+    if ($payloadFiles.Count -eq 0) {
+        throw "No kernel source at '$payloadSourceDir' to compare with; build hybrid instead."
+    }
+
+    $nanovdbDir = Join-Path $libRoot "win64_vc15\openvdb\include\nanovdb"
+    $changed = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $payloadFiles) {
+        $relative = $file.FullName.Substring($payloadSourceDir.Length).TrimStart('\')
+        $repoFile = if ($relative -like "nanovdb\*") {
+            Join-Path $nanovdbDir $relative.Substring("nanovdb\".Length)
+        }
+        else {
+            Join-Path $scriptRoot "src\$relative"
+        }
+
+        if (-not (Test-Path -LiteralPath $repoFile)) {
+            [void]$changed.Add("$relative (missing)")
+        }
+        elseif (-not [string]::Equals((Get-NormalizedText -Path $file.FullName), (Get-NormalizedText -Path $repoFile), [System.StringComparison]::Ordinal)) {
+            [void]$changed.Add($relative)
+        }
+    }
+
+    if ($changed.Count -gt 0) {
+        throw ("Kernel source differs from '$payloadSourceDir' in: $($changed -join ', '). " +
+               "The payload's kernels would not match ccycles.dll; build hybrid instead.")
+    }
+    Write-Log "Kernel source matches '$payloadSourceDir' ($($payloadFiles.Count) files)."
+}
+
+# source\ lacks the oneAPI device kernel and the kernel CMake, so hold src\kernel to the landing branch too.
+function Assert-KernelTreeMatchesLanding {
+    $ref = "origin/$kernelLandingBranch"
+    $resolved = & git -C $scriptRoot rev-parse --verify --quiet "$ref^{commit}"
+    if ($LASTEXITCODE -ne 0 -or -not $resolved) {
+        throw "Could not find '$ref' to compare src\kernel with; fetch it, or build hybrid instead."
+    }
+
+    $changed = @(& git -C $scriptRoot diff --name-only $ref -- src/kernel)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git diff against '$ref' failed with code $LASTEXITCODE."
+    }
+    if ($changed.Count -gt 0) {
+        throw ("src\kernel differs from '$ref' in: $($changed -join ', '). " +
+               "The payload's kernels would not match ccycles.dll; build hybrid instead.")
+    }
+    Write-Log "src\kernel matches '$ref'."
+}
+
+function Get-PeImportNames {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x4550) {
+        throw "'$Path' is not a PE file."
+    }
+    $sectionCount = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optionalHeader = $peOffset + 24
+    $sectionTable = $optionalHeader + [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $is64 = ([BitConverter]::ToUInt16($bytes, $optionalHeader) -eq 0x20B)
+    $dataDirectories = $optionalHeader + $(if ($is64) { 112 } else { 96 })
+
+    function ConvertTo-FileOffset([uint32]$Rva) {
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $section = $sectionTable + 40 * $i
+            $va = [BitConverter]::ToUInt32($bytes, $section + 12)
+            $size = [Math]::Max([BitConverter]::ToUInt32($bytes, $section + 8), [BitConverter]::ToUInt32($bytes, $section + 16))
+            if ($Rva -ge $va -and $Rva -lt $va + $size) {
+                return [int]($Rva - $va + [BitConverter]::ToUInt32($bytes, $section + 20))
+            }
+        }
+        throw "RVA $Rva of '$Path' is outside every section."
+    }
+
+    function Read-AsciiZ([int]$Offset) {
+        $end = $Offset
+        while ($bytes[$end] -ne 0) { $end++ }
+        return [System.Text.Encoding]::ASCII.GetString($bytes, $Offset, $end - $Offset)
+    }
+
+    $names = New-Object System.Collections.Generic.List[string]
+    # Import table (directory 1, 20-byte descriptors, name RVA at +12) and
+    # delay-load table (directory 13, 32-byte descriptors, name RVA at +4).
+    foreach ($table in @(@(1, 20, 12), @(13, 32, 4))) {
+        $rva = [BitConverter]::ToUInt32($bytes, $dataDirectories + 8 * $table[0])
+        if ($rva -eq 0) { continue }
+        $descriptor = ConvertTo-FileOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($bytes, $descriptor + $table[2])
+            if ($nameRva -eq 0) { break }
+            [void]$names.Add((Read-AsciiZ (ConvertTo-FileOffset $nameRva)))
+            $descriptor += $table[1]
+        }
+    }
+    return $names
+}
+
+# Without OptiX (CFGMGR32) or oneAPI (sycl) ccycles.dll loads fine and silently drops those GPUs.
+function Assert-GpuBackendImports {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Expected '$Path' to check its imports."
+    }
+    $imports = Get-PeImportNames -Path $Path
+    $missing = @()
+    if (-not ($imports -match '^sycl\d*d?\.dll$')) { $missing += "sycl (oneAPI)" }
+    if (-not ($imports -contains "cfgmgr32.dll")) { $missing += "CFGMGR32 (OptiX)" }
+    if ($missing.Count -gt 0) {
+        throw "'$Path' does not import $($missing -join ' or '); not copying it. Imports: $($imports -join ', ')."
+    }
+    Write-Log "ccycles.dll imports $(($imports -match '^sycl') -join ', ') and CFGMGR32."
 }
 
 function Promote-DebuggableWrappersToInstall {
@@ -421,8 +582,8 @@ try {
     Write-Log "Script root: $scriptRoot"
     Write-Log "Build mode: $buildMode"
     Write-Log "Build config: $buildConfig"
-    if ($isMinimalMode) {
-        Write-Log "Minimal mode: ccycles.dll only (CUDA/OptiX/HIP/oneAPI disabled, hybrid-style wrapper promotion enabled)."
+    if ($isWrapperMode) {
+        Write-Log "Wrapper mode: ccycles.dll/pdb only (CUDA/OptiX/HIP/oneAPI enabled with no kernel binaries, no Linux libraries, no Docker stage; version info still applied)."
     }
     if ($wrappersConfig) {
         Write-Log "Wrapper override config: $wrappersConfig"
@@ -446,10 +607,17 @@ try {
         }
         $cyclesLibVersion = Get-CyclesLibrariesVersion
         $svnLibBaseUrl = "https://svn.blender.org/svnroot/bf-blender/tags/blender-$cyclesLibVersion-release/lib"
-        if (-not $isMinimalMode) {
+        if (-not $isWrapperMode) {
             Ensure-SvnLib -LibName "linux_x86_64_glibc_228" -SvnLibBaseUrl $svnLibBaseUrl
         }
         Ensure-SvnLib -LibName "win64_vc15" -SvnLibBaseUrl $svnLibBaseUrl
+    }
+
+    if ($isWrapperMode) {
+        Invoke-TimedStage -Name "Check Kernel Source" -Action {
+            Assert-KernelSourceUnchanged
+            Assert-KernelTreeMatchesLanding
+        }
     }
 
     Invoke-TimedStage -Name "Clean Build Folders" -Action {
@@ -472,14 +640,15 @@ try {
             "-DWINDOWS_KITS_DIR=$windowsKitsDir"
         )
 
-        if ($isMinimalMode) {
+        if ($isWrapperMode) {
             $cmakeArgs += @(
-                "-DWITH_CYCLES_DEVICE_CUDA=OFF",
-                "-DWITH_CYCLES_DEVICE_OPTIX=OFF",
+                "-DWITH_CYCLES_DEVICE_CUDA=ON",
+                "-DWITH_CYCLES_DEVICE_OPTIX=ON",
                 "-DWITH_CYCLES_CUDA_BINARIES=OFF",
-                "-DWITH_CYCLES_DEVICE_HIP=OFF",
+                "-DOPTIX_ROOT_DIR=$optixRoot",
+                "-DWITH_CYCLES_DEVICE_HIP=ON",
                 "-DWITH_CYCLES_HIP_BINARIES=OFF",
-                "-DWITH_CYCLES_DEVICE_ONEAPI=OFF",
+                "-DWITH_CYCLES_DEVICE_ONEAPI=ON",
                 "-DWITH_CYCLES_ONEAPI_BINARIES=OFF"
             )
         }
@@ -501,7 +670,8 @@ try {
 
         Push-Location $buildDir
         try {
-            & $cmakeExe --build . --target install --config $buildConfig | Out-Host
+            $buildTarget = if ($isWrapperMode) { "ccycles" } else { "install" }
+            & $cmakeExe --build . --target $buildTarget --config $buildConfig | Out-Host
             $buildExitCode = $LASTEXITCODE
         }
         finally {
@@ -509,7 +679,18 @@ try {
         }
 
         if ($buildExitCode -ne 0) {
+            if ($isWrapperMode) {
+                throw "Wrapper build failed with code $buildExitCode."
+            }
             throw "CMake build/install failed with code $buildExitCode."
+        }
+
+        if ($isWrapperMode) {
+            # Staged in the install dir so versioninfo_changer.ps1 stamps it there.
+            New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+            Promote-DebuggableWrappersToInstall -WrapperConfig $buildConfig
+            Promote-CcyclesPdbToInstall -ConfigCandidates @($buildConfig)
+            return
         }
 
         if ($wrappersConfig) {
@@ -551,12 +732,18 @@ try {
     }
 
     Invoke-TimedStage -Name "Copy Build Outputs" -Action {
-        Copy-AllOutputs
+        Assert-GpuBackendImports -Path (Join-Path $installDir "ccycles.dll")
+        if ($isWrapperMode) {
+            Copy-WrapperOnlyOutputs
+        }
+        else {
+            Copy-AllOutputs
+        }
     }
 
     Invoke-TimedStage -Name "Docker HIP Build" -Action {
-        if ($isMinimalMode) {
-            Write-Log "Skipping Docker HIP step in minimal mode."
+        if ($isWrapperMode) {
+            Write-Log "Skipping Docker HIP step in wrapper mode."
             return
         }
 
