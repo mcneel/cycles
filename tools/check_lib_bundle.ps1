@@ -1,19 +1,20 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Checks that lib\windows_x64 is the library bundle this repository pins, with real
+    Checks that lib\windows_x64 is the library bundle lib_pins.txt pins, with real
     files rather than Git LFS pointers.
 
 .DESCRIPTION
     Another bundle can silently link Cycles against the wrong library versions.
-    Recognises the submodule itself (lib\windows_x64\.git, as make_update.py makes it)
-    and junctions into a shared sibling lib-windows_x64 clone, whose HEAD is compared.
+    Recognises a clone in lib\windows_x64 (as build_cycles.ps1 or the former submodule
+    made it), whose HEAD is compared; a restored backup, whose BLENDER_LIB_COMMIT is;
+    and junctions into a shared sibling lib-windows_x64 clone.
 
     Exit codes, so build_cycles.ps1 and run_checks.ps1 can act on them:
       0  bundle matches the pin
       1  bundle is a different commit than the pin           (the LOUD case)
       2  bundle files are LFS pointers that were never pulled
-      3  cannot tell (not a git checkout, unknown layout) - reported, not failed
+      3  cannot tell (no pin, unknown layout) - reported, not failed
       4  lib\windows_x64 is missing or empty - the caller fetches it
 
 .PARAMETER CyclesRoot
@@ -64,12 +65,13 @@ if (-not (Test-Path -LiteralPath $libDir -PathType Container) -or
 # ------------------------------------------------------------------ the pin
 
 $recorded = $null
-try {
-    $line = & git -C $CyclesRoot ls-tree HEAD lib/windows_x64 2>$null
-    if ($line -match '\b([0-9a-f]{40})\b') { $recorded = $Matches[1] }
-} catch { }
+$pins = Join-Path $CyclesRoot 'lib_pins.txt'
+if (Test-Path -LiteralPath $pins) {
+    $line = Get-Content -LiteralPath $pins | Where-Object { $_ -match '^windows_x64\s' } | Select-Object -First 1
+    if ("$line" -match '^windows_x64\s+([0-9a-f]{40})\b') { $recorded = $Matches[1] }
+}
 if (-not $recorded) {
-    if (-not $Quiet) { Write-Host "   cannot read the pinned bundle commit (is $CyclesRoot a git checkout?) - bundle not verified" -ForegroundColor DarkYellow }
+    if (-not $Quiet) { Write-Host "   cannot read the windows_x64 pin from $pins - bundle not verified" -ForegroundColor DarkYellow }
     exit 3
 }
 
@@ -79,9 +81,14 @@ $actual = $null
 $layout = $null
 $cloneDir = $null
 
+$marker = Join-Path $libDir 'BLENDER_LIB_COMMIT'
 if (Test-Path -LiteralPath (Join-Path $libDir '.git')) {
-    $layout = 'submodule'
+    $layout = 'clone'
     $cloneDir = $libDir
+}
+elseif (Test-Path -LiteralPath $marker) {
+    $layout = 'backup'
+    $actual = "$(Get-Content -LiteralPath $marker -TotalCount 1)".Trim()
 }
 else {
     # Junction layout: any entry's target, one level up, is the sibling clone.
@@ -128,10 +135,14 @@ foreach ($p in $probes) {
 $short = { param($s) $s.Substring(0, 9) }
 
 if ($actual -ne $recorded) {
-    $fix = if ($layout -eq 'submodule') {
-        @("cd `"$CyclesRoot`"", "python src\cmake\make_update.py --no-cycles")
+    $fix = if ($layout -eq 'backup') {
+        @("Remove-Item -Recurse -Force `"$libDir`"", "then build again: build_cycles.ps1 fetches the pinned bundle.",
+          "If projects.blender.org is unreachable, unpack that bundle's backup instead",
+          "(BUILDING.md, 'Library bundle').")
     } else {
-        @("git -C `"$cloneDir`" fetch origin", "git -C `"$cloneDir`" checkout $recorded", "git -C `"$cloneDir`" lfs pull")
+        # Keep a full clone full: --depth 1 would make it shallow.
+        $shallow = "$(& git -C $cloneDir rev-parse --is-shallow-repository 2>$null)".Trim() -eq 'true'
+        @("git -C `"$cloneDir`" fetch$(if ($shallow) { ' --depth 1' }) origin $recorded", "git -C `"$cloneDir`" checkout $recorded", "git -C `"$cloneDir`" lfs pull")
     }
     Write-Loud (@(
         "This tree pins Blender library bundle  $(& $short $recorded)",
@@ -143,14 +154,14 @@ if ($actual -ne $recorded) {
         "To fix:"
     ) + ($fix | ForEach-Object { "    $_" }) + @(
         "",
-        "If the pin itself is what should move, change the lib/windows_x64 submodule",
-        "commit in this repository and republish the payload."
+        "If the pin itself is what should move, change windows_x64 in lib_pins.txt",
+        "and republish the payload."
     ))
     exit 1
 }
 
 if ($pointers.Count) {
-    $fix = if ($layout -eq 'submodule') { "git -C `"$libDir`" lfs pull" } else { "git -C `"$cloneDir`" lfs pull" }
+    $fix = if ($cloneDir) { "git -C `"$cloneDir`" lfs pull" } else { "Remove-Item -Recurse -Force `"$libDir`", then build again" }
     Write-Loud (@(
         "lib\windows_x64 is at the pinned bundle $(& $short $recorded), but these are Git LFS",
         "pointers, not libraries - the LFS objects were never downloaded:"

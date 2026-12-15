@@ -108,7 +108,7 @@ function ConvertTo-CMakePath([string]$p) { return $p.Replace('\', '/') }
 Write-Step "Checking prerequisites"
 
 # Visual Studio anchors everything: CMake and Ninja ship in its "C++ CMake tools for
-# Windows" component, which Rhino's .vsconfig installs. git and python are only needed
+# Windows" component, which Rhino's .vsconfig installs. git and Git LFS are only needed
 # to fetch the library bundle, so they are checked there.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found. Install Visual Studio 2022 or newer." }
@@ -241,13 +241,12 @@ else {
 
 # ------------------------------------------------------------------ libraries
 
-# Precompiled libraries: lib/<platform> (a git submodule), else a non-empty sibling
-# ../lib (the 3.5-era layout), else fetch the pinned bundle.
+# Precompiled libraries: lib/<platform>, else a non-empty sibling ../lib (the 3.5-era
+# layout), else fetch the bundle lib_pins.txt names.
 $libModern = Join-Path $cyclesRoot 'lib\windows_x64'
 $libLegacy = Join-Path (Split-Path -Parent $cyclesRoot) 'lib'
 
-# lib/windows_x64 is 'update = none', so a fresh clone leaves it an empty directory:
-# present means non-empty.
+# An unpopulated former submodule leaves lib/windows_x64 empty: present means non-empty.
 function Test-HasContent([string]$Dir) {
     (Test-Path -LiteralPath $Dir -PathType Container) -and
         [bool](Get-ChildItem -LiteralPath $Dir -Force | Select-Object -First 1)
@@ -262,24 +261,57 @@ elseif (Test-HasContent $libLegacy) {
 }
 else {
     Write-Host "   Libraries missing - fetching the pinned bundle" -ForegroundColor Yellow
-    $makeUpdate = Join-Path $cyclesRoot 'src\cmake\make_update.py'
-    if (-not (Test-Path $makeUpdate)) { throw "make_update.py not found at '$makeUpdate'." }
+    $pin = -split (Get-Content -LiteralPath (Join-Path $cyclesRoot 'lib_pins.txt') |
+        Where-Object { $_ -match '^windows_x64\s' } | Select-Object -First 1)
+    if ($pin.Count -lt 3) { throw "lib_pins.txt in '$cyclesRoot' has no windows_x64 line." }
+    $libCommit = $pin[1]
+    $libUrl = $pin[2]
 
-    # Only checked here, so a developer who has the bundle never needs git or python.
-    foreach ($tool in 'git', 'python') {
-        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-            throw ("'$tool' is needed to fetch the precompiled Cycles libraries and was " +
-                   "not found on PATH. Run bootstrap.exe from the root of the Rhino repo.")
+    # Only checked here, so a developer who has the bundle never needs git.
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw ("git is needed to fetch the precompiled Cycles libraries and was " +
+               "not found on PATH. Run bootstrap.exe from the root of the Rhino repo.")
+    }
+    # Fetched into a staging folder and renamed once complete, so an interrupted fetch
+    # never leaves a lib\windows_x64 that the next build takes as present. The next
+    # build resumes a leftover staging folder, keeping the LFS files it already has.
+    $libPartial = "$libModern.partial"
+    New-Item -ItemType Directory -Force -Path $libPartial | Out-Null
+
+    # Start-Process, as git's progress on stderr would stop this script under Stop.
+    function Invoke-LibGit([string[]]$GitArgs, [string]$Hint) {
+        $p = Start-Process -FilePath 'git' -ArgumentList $GitArgs -WorkingDirectory $libPartial `
+            -NoNewWindow -Wait -PassThru
+        if ($p.ExitCode -ne 0) {
+            throw "git $($GitArgs -join ' ') failed in '$libPartial' with exit code $($p.ExitCode).$Hint"
         }
     }
-    # make_update.py checks out the pinned library commit; --no-cycles stops it running
-    # 'git pull --rebase' on cycles-core. -WorkingDirectory, as Set-Location does not
-    # reach a child process.
-    $proc = Start-Process -FilePath 'python' -ArgumentList "`"$makeUpdate`"", '--no-cycles' `
-        -WorkingDirectory $cyclesRoot -NoNewWindow -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "Fetching the libraries failed with exit code $($proc.ExitCode)." }
-    if (-not (Test-HasContent $libModern) -and -not (Test-HasContent $libLegacy)) {
-        throw "make_update.py completed but no library folder appeared in '$libModern'."
+    $offline = " If $libUrl is unreachable, unpack the backup BUILDING.md lists under 'Library bundle' into lib\ and delete '$libPartial'."
+
+    Invoke-LibGit @('lfs', 'version') ' Git LFS is missing: run bootstrap.exe from the root of the Rhino repo.'
+    # Only the pinned commit, shallow: the full history is enormous. LFS files come with
+    # 'lfs pull', which shows progress, rather than with the checkout. Every step is safe
+    # to repeat in a resumed folder.
+    Invoke-LibGit @('init', '-q')
+    Invoke-LibGit @('config', 'remote.origin.url', $libUrl)
+    Invoke-LibGit @('lfs', 'install', '--local')
+    Invoke-LibGit @('fetch', '--depth', '1', 'origin', $libCommit) $offline
+    $env:GIT_LFS_SKIP_SMUDGE = '1'
+    try { Invoke-LibGit @('checkout', '-q', 'FETCH_HEAD') }
+    finally { Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue }
+    Invoke-LibGit @('lfs', 'pull') $offline
+    # An empty lib\windows_x64 (an unpopulated former submodule) is in the way; no
+    # -Recurse, so nothing that has content is ever deleted here.
+    if (Test-Path -LiteralPath $libModern) { Remove-Item -LiteralPath $libModern -Force }
+    # Antivirus scanning the fresh files can block renaming the folder for a while.
+    for ($try = 1; ; $try++) {
+        try { Rename-Item -LiteralPath $libPartial -NewName (Split-Path -Leaf $libModern) -ErrorAction Stop; break }
+        catch {
+            if ($try -ge 30) {
+                throw "Could not rename '$libPartial' to '$libModern': $($_.Exception.Message) Rename it by hand once nothing holds it open."
+            }
+            Start-Sleep -Seconds 2
+        }
     }
 }
 

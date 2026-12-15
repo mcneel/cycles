@@ -1,0 +1,9 @@
+# Blender's precompiled libraries that Rhino's Cycles builds against, fetched into
+# lib/<platform> by build_cycles.ps1 (Windows) and `make deps` (macOS).
+# Plain pins, not submodules: TeamCity fetches every submodule of a Rhino build, even
+# `update = none` ones, so Blender's server being down broke Rhino builds.
+# Moving a pin, and the backups: BUILDING.md, "Library bundle".
+#
+# platform    commit                                    repository
+windows_x64   60d6e96b917568278d400a4024c98da0fb777338  https://projects.blender.org/blender/lib-windows_x64.git
+macos_arm64   5a140a8ccc8c070221b1b06e2c6f89f136c5758d  https://projects.blender.org/blender/lib-macos_arm64.git

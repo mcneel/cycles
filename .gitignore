@@ -41,3 +41,6 @@ smoketest/rel/
 # MSBuild writes these next to a project when MSBUILDEMITSOLUTION is set.
 *.metaproj
 *.metaproj.tmp
+
+# Blender's precompiled libraries, fetched at the commits in lib_pins.txt.
+/lib/

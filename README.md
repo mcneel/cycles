@@ -42,7 +42,7 @@ See [BUILDING.md](BUILDING.md).
 | `fix-cycles-sxs.ps1` | Windows payload fixup: side-by-side manifests on the DLLs ccycles loads |
 | `GNUmakefile`, `fix-cycles-rpaths.sh`, `fix-cycles-tbb.sh` | macOS build and payload fixups |
 | `make.bat` | upstream wrapper; Rhino builds go through `build_cycles.ps1` instead |
-| `lib/` | Blender's precompiled libraries, as submodules fetched on demand |
+| `lib/`, `lib_pins.txt` | Blender's precompiled libraries (gitignored), fetched on demand at the pinned commits |
 | `tools/run_checks.ps1`, `tools/audit_*.py`, `tools/check_lib_bundle.ps1` | static checks |
 | `tools/DIAGNOSTICS.md` | runtime diagnostic switches |
 | `smoketest/` | console harness that renders through csycles without Rhino |

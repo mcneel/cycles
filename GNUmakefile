@@ -57,21 +57,21 @@ endif
 # `make payload`: fetch deps, build release, copy into big_libs.
 
 MAC_LIB_DIR:=lib/macos_arm64
-MAC_LIB_URL:=https://projects.blender.org/blender/lib-macos_arm64.git
 BIG_LIBS:=../../../../../big_libs/RhinoCycles/ccycles/osx/release
 
-# The lib submodule is `update = none`, so a fresh checkout has an empty lib/.
-# Fetch only the pinned commit, shallow: the full history is enormous.
+# Fetch only the commit lib_pins.txt pins, shallow: the full history is enormous.
 deps:
 	@if [ -d "$(MAC_LIB_DIR)/tbb" ]; then \
 		echo "deps: $(MAC_LIB_DIR) already present"; \
 	else \
-		sha=`git ls-tree HEAD $(MAC_LIB_DIR) | awk '{print $$3}'`; \
+		set -- `awk '$$1 == "macos_arm64" { sub(/\r$$/, ""); print $$2, $$3 }' lib_pins.txt`; \
+		sha=$$1; url=$$2; \
+		test -n "$$url" || { echo "deps: lib_pins.txt has no macos_arm64 line" >&2; exit 1; }; \
 		echo "deps: fetching $(MAC_LIB_DIR) at $$sha (about 2.4 GB, once)"; \
 		mkdir -p "$(MAC_LIB_DIR)"; \
 		if [ ! -d "$(MAC_LIB_DIR)/.git" ]; then \
 			git -C "$(MAC_LIB_DIR)" init -q .; \
-			git -C "$(MAC_LIB_DIR)" remote add origin $(MAC_LIB_URL); \
+			git -C "$(MAC_LIB_DIR)" remote add origin $$url; \
 		fi; \
 		git -C "$(MAC_LIB_DIR)" fetch --depth 1 origin $$sha; \
 		git -C "$(MAC_LIB_DIR)" checkout -q FETCH_HEAD; \

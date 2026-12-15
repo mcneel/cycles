@@ -1,5 +1,5 @@
 # Weekly: while upstream Cycles pins a different Blender library bundle than our
-# lib/windows_x64 submodule, keep one issue open; close it when the pins agree.
+# windows_x64 line in lib_pins.txt, keep one issue open; close it when the pins agree.
 
 name: Library bundle watch
 
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - run: |
-          ours=$(git ls-tree HEAD lib/windows_x64 | awk '{print $3}')
+          ours=$(awk '$1 == "windows_x64" { print $2 }' lib_pins.txt)
           git clone --quiet --depth 1 --no-checkout --branch "$REF" "$UPSTREAM" upstream
           theirs=$(git -C upstream ls-tree HEAD lib/windows_x64 | awk '{print $3}')
           echo "ours $ours / upstream $REF $theirs"
@@ -35,7 +35,7 @@ jobs:
             gh issue create --title "$TITLE" --body "Upstream Cycles \`$REF\` pins bundle \`${theirs:0:9}\`, we pin \`${ours:0:9}\`.
           https://projects.blender.org/blender/lib-windows_x64/commit/$theirs
 
-          To move: change the \`lib/windows_x64\` submodule commit, build, run \`publish_payload.ps1\`, commit the payload.
+          To move: set \`windows_x64\` and \`macos_arm64\` in \`lib_pins.txt\` to upstream's \`lib/\` submodule commits, back up both bundles, build, run \`publish_payload.ps1\`, commit the payload.
           Everyone's next from-source build then fetches the new bundle. This issue closes itself once the pins agree."
           elif [ "$theirs" = "$ours" ] && [ -n "$open" ]; then
             gh issue close "$open" --comment "Pins agree again."

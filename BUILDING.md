@@ -53,7 +53,7 @@ A pull that republishes `release` makes it newer, so it wins again by itself.
   build AMD kernels, which publishing requires. No AMD GPU is needed. To have bootstrap
   launch a copy of the installer instead, set `RHINO_ROCM_INSTALLER` to its path with
   `setx` (user or machine level, because bootstrap relaunches itself elevated).
-- git, python and Git LFS on `PATH` for the first from-source build, which fetches
+- git and Git LFS on `PATH` for the first from-source build, which fetches
   Blender's precompiled libraries (about 6.5 GB) into `lib/windows_x64`.
 
 No SDK is fatal. CUDA and HIP device support is compiled in regardless; a missing SDK
@@ -143,19 +143,37 @@ its first error. The full build output is in `build/build_cycles_last.log`.
 
 ### Library bundle
 
-`lib/windows_x64` is a submodule; its commit pins the Blender library bundle
-everyone builds against. Every build checks it with `tools/check_lib_bundle.ps1` and
-stops with a red banner and the fix on a mismatch or on unpulled LFS files
-(`-AllowLibraryMismatch` overrides). `build_cycles.ps1` fetches a missing bundle
-itself; to fetch or reset it by hand, from cycles-core:
+`lib_pins.txt` pins the Blender library bundles everyone builds against:
+`windows_x64` here, `macos_arm64` on the Mac. They are not submodules, unlike
+upstream's: TeamCity fetches every submodule of a Rhino build, even `update = none`
+ones, so Blender's server being down broke Rhino builds. Every build checks
+`lib/windows_x64` with `tools/check_lib_bundle.ps1` and stops with a red banner and
+the fix on a mismatch or on unpulled LFS files (`-AllowLibraryMismatch` overrides).
+`build_cycles.ps1` fetches a missing bundle itself, into `lib/windows_x64.partial`
+until it is complete, and resumes that folder after an interruption; to fetch it
+again, delete `lib/windows_x64` and build. `make.bat update` no longer fetches
+libraries.
 
-    python src\cmake\make_update.py --no-cycles
+A checkout that had the bundle as a submodule keeps it, and git warns once that it is
+`unable to rmdir 'lib/windows_x64'`. If git recurses into submodules
+(`submodule.recurse`, `--recurse-submodules`), it deletes the folder instead, and the
+next build fetches the bundle again. Once a former submodule's folder is gone, its
+git data, LFS files included (about 6.5 GB), stays behind in the folder
+`git rev-parse --git-path modules/lib/windows_x64` prints in cycles-core; delete it.
 
-Not `make.bat update`: that also runs `git pull --rebase` in cycles-core. Moving the
-pin is a normal commit followed by a republish;
+If projects.blender.org is unreachable, delete any leftover `lib/windows_x64` or
+`lib/windows_x64.partial` and unpack the backup of the pinned bundle into `lib/`
+(each zip holds its platform folder, with the commit in `BLENDER_LIB_COMMIT`):
+[windows_x64 60d6e96b](https://drive.google.com/file/d/1p1FFWUEBsW7MEa-Cg61ogiLHecCfK0mH/view),
+[macos_arm64 5a140a8c](https://drive.google.com/file/d/1SyOiga28Mz93MhJMF9R787f16IxILER-/view).
+
+Moving a pin is a commit to `lib_pins.txt` followed by a republish, plus backups of
+the new bundles next to the old ones;
 `.github/workflows/lib-bundle-watch.yaml` opens an issue when upstream's pin moves.
-After moving it, regenerate the third-party notices from the matching Blender
-release's `license/license.md`:
+Merging upstream Cycles brings its `lib/` submodules and `.gitmodules` back: delete
+them again and copy upstream's `lib/windows_x64` and `lib/macos_arm64` commits into
+`lib_pins.txt`. After moving a pin, regenerate the third-party notices from the
+matching Blender release's `license/license.md`:
 
     python tools\gather_licenses.py <Blender>\license\license.md
 
