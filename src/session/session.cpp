@@ -400,6 +400,22 @@ RenderWork Session::run_update_for_next_iteration()
        * The scene will lock itself for the short period if it needs to update kernel features. */
       scene_lock.unlock();
       scene->load_kernels(progress);
+
+      /* Wait for background compilations before the scene update, which can already run
+       * kernels (e.g. background shader eval), and without the scene mutex, so a cancel
+       * doesn't have to wait for the compiler. The scene can change while waiting, so load
+       * again until its kernel features no longer need new kernels. */
+      string device_status;
+      do {
+        while (!device->is_ready(device_status)) {
+          progress.set_status(device_status);
+          if (progress.get_cancel()) {
+            return render_work;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+      } while (scene->load_kernels(progress));
+
       scene_lock.lock();
     }
 
@@ -413,16 +429,6 @@ RenderWork Session::run_update_for_next_iteration()
 
     path_trace_->load_kernels();
     path_trace_->alloc_work_memory();
-
-    /* Wait for device to be ready (e.g. finish any background compilations). */
-    string device_status;
-    while (!device->is_ready(device_status)) {
-      progress.set_status(device_status);
-      if (progress.get_cancel()) {
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
 
     progress.add_skip_time(update_timer, params.background);
   }
