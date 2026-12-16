@@ -248,6 +248,14 @@ void Scene::device_update(Device *device_, Progress &progress)
     if (!kernels_loaded || loaded_kernel_features != kernel_features) {
       mutex.unlock();
       kernels_reloaded |= load_kernels(progress);
+
+      /* Wait for background compilations still without the mutex: the device updates below can
+       * already run kernels, and a cancel shouldn't have to wait for the compiler. */
+      string device_status;
+      while (!progress.get_cancel() && !device->is_ready(device_status)) {
+        progress.set_status(device_status);
+        time_sleep(0.2);
+      }
       mutex.lock();
     }
 

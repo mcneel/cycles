@@ -393,6 +393,11 @@ MetalKernelPipeline *ShaderCache::get_best_pipeline(DeviceKernel kernel, const M
       return best_match;
     }
 
+    /* A cancelled device's queued compiles are skipped, so its kernel may never load. */
+    if (MetalDevice::is_device_cancelled(device->device_id)) {
+      return nullptr;
+    }
+
     /* Spin until a matching kernel is loaded, or we're shutting down. */
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
