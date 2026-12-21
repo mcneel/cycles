@@ -100,6 +100,190 @@ function Invoke-TimedStage {
     }
 }
 
+function Resolve-VsBuildEnv {
+    # Auto-detect the newest installed Visual Studio that this CMake can target (VS2019/VS2022;
+    # VS18+ has no CMake generator yet) and derive the generator name + MSVC redist dir from it.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) {
+        throw "vswhere.exe not found at '$vswhere'; cannot locate Visual Studio."
+    }
+
+    $query = @("-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-version", "[16.0,18.0)", "-latest", "-property")
+    $installPath = (& $vswhere @query "installationPath") | Select-Object -First 1
+    $installVersion = (& $vswhere @query "installationVersion") | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($installPath)) {
+        throw "No Visual Studio 2019/2022 with the C++ toolset (VC.Tools.x86.x64) was found."
+    }
+
+    $major = [int]($installVersion.Split('.')[0])
+    $generator = switch ($major) {
+        17 { "Visual Studio 17 2022" }
+        16 { "Visual Studio 16 2019" }
+        default { throw "Unsupported Visual Studio major version '$major' for this CMake's generators." }
+    }
+
+    $redistRoot = Join-Path $installPath "VC\Redist\MSVC"
+    if (-not (Test-Path $redistRoot)) {
+        throw "MSVC redist folder not found at '$redistRoot'."
+    }
+    $redistDir = Get-ChildItem $redistRoot -Directory |
+        Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Name } |
+        Select-Object -Last 1 -ExpandProperty FullName
+    if ([string]::IsNullOrWhiteSpace($redistDir)) {
+        throw "No numbered MSVC redist version folder found under '$redistRoot'."
+    }
+
+    return [PSCustomObject]@{
+        Generator   = $generator
+        RedistDir   = ($redistDir -replace '\\', '/')
+        InstallPath = $installPath
+    }
+}
+
+function Import-CudaHostToolsetEnv {
+    # nvcc resolves its own host compiler and headers from the environment, so -T v142 (which
+    # only steers the C++ projects) does not reach it. MSVC 14.40+ ships an STL that hard-errors
+    # on any CUDA older than 12.4 ("STL1002"), so with 12.2 pinned for the PTX ISA (RH-98331) the
+    # kernels cannot compile until the environment is pinned to a 14.3x-or-older toolset too.
+    # Import a vcvars environment for the newest toolset that predates that assert.
+    param([Parameter(Mandatory = $true)][string]$InstallPath,
+          [string]$MaxToolsetVersion = "14.39")
+
+    $toolsRoot = Join-Path $InstallPath "VC\Tools\MSVC"
+    if (-not (Test-Path $toolsRoot)) {
+        throw "MSVC tools folder not found at '$toolsRoot'."
+    }
+
+    $max = [version]$MaxToolsetVersion
+    $toolset = Get-ChildItem $toolsRoot -Directory |
+        Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+        Where-Object { [version]("{0}.{1}" -f $_.Name.Split('.')[0], $_.Name.Split('.')[1]) -le $max } |
+        Sort-Object { [version]$_.Name } |
+        Select-Object -Last 1
+
+    if (-not $toolset) {
+        $installed = (Get-ChildItem $toolsRoot -Directory | ForEach-Object { $_.Name }) -join ', '
+        throw ("No MSVC toolset <= $MaxToolsetVersion found under '$toolsRoot' (installed: $installed). " +
+               "nvcc needs one: 14.40+ ships an STL that refuses CUDA older than 12.4, and the kernels " +
+               "must be built with 12.2 (RH-98331). Install the 'MSVC v142 - VS 2019 C++ build tools' " +
+               "component from the Visual Studio Installer -- it sits alongside your current toolset.")
+    }
+
+    $vcvarsall = Join-Path $InstallPath "VC\Auxiliary\Build\vcvarsall.bat"
+    if (-not (Test-Path $vcvarsall)) {
+        throw "vcvarsall.bat not found at '$vcvarsall'."
+    }
+
+    $verArg = "{0}.{1}" -f $toolset.Name.Split('.')[0], $toolset.Name.Split('.')[1]
+    $imported = 0
+    cmd /c "`"$vcvarsall`" x64 -vcvars_ver=$verArg >nul 2>&1 && set" | ForEach-Object {
+        if ($_ -match '^([^=]+)=(.*)$') {
+            Set-Item -Path ("Env:" + $matches[1]) -Value $matches[2] -ErrorAction SilentlyContinue
+            $imported++
+        }
+    }
+
+    if ($imported -eq 0 -or [string]::IsNullOrWhiteSpace($env:VCToolsVersion)) {
+        throw "Failed to import a vcvars environment for MSVC $verArg from '$vcvarsall'."
+    }
+
+    Write-Log "nvcc host toolset pinned to MSVC $env:VCToolsVersion (<= $MaxToolsetVersion, so its STL accepts CUDA $requiredCudaVersion)."
+}
+
+function Restore-ProcessEnvironment {
+    # Undo the build's environment changes, or a later build in this shell gets its MSVC toolset and PATH.
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Saved)
+
+    $savedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Saved.Keys) { [void]$savedNames.Add([string]$name) }
+    # Env: rather than [Environment]: PowerShell's own view of a deleted variable can lag otherwise.
+    foreach ($item in @(Get-ChildItem Env:)) {
+        if (-not $savedNames.Contains($item.Name)) {
+            Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($entry in $Saved.GetEnumerator()) {
+        Set-Item -LiteralPath "Env:$($entry.Key)" -Value ([string]$entry.Value)
+    }
+}
+
+function Resolve-CudaToolkit {
+    # Deliberately does NOT consult PATH or CUDA_PATH -- drifting to whatever toolkit the
+    # machine happens to have is the bug this guards against. Set RHINO_CUDA_ROOT to
+    # override with a non-standard install (an extracted conda tarball works fine).
+    param([string]$Version, [switch]$AllowAnyVersion)
+
+    $candidates = @(
+        $env:RHINO_CUDA_ROOT,
+        "C:\cuda$($Version -replace '\.', '')",
+        "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$Version"
+    ) | Where-Object { $_ }
+
+    foreach ($candidate in $candidates) {
+        $nvcc = Join-Path $candidate "bin\nvcc.exe"
+        if (-not (Test-Path $nvcc)) { continue }
+        $reported = (& $nvcc --version 2>&1 | Select-String -Pattern 'release ([0-9]+\.[0-9]+)').Matches.Groups[1].Value
+        if ($reported -eq $Version) {
+            Write-Log "CUDA $Version toolkit: $candidate"
+            return $candidate
+        }
+        Write-Log "Ignoring CUDA toolkit at '$candidate': reports $reported, need $Version."
+    }
+
+    if ($AllowAnyVersion) {
+        # Wrapper mode compiles no kernels, but DEVICE_CUDA/DEVICE_OPTIX stay ON, so CMake
+        # still needs a toolkit for headers and the driver stubs -- just not a specific one.
+        $anyRoots = @($env:RHINO_CUDA_ROOT, $env:CUDA_PATH)
+        $anyRoots += @(Get-ChildItem -Path "C:\" -Directory -Filter "cuda*" -ErrorAction SilentlyContinue |
+                       Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+        $anyRoots += @(Get-ChildItem -Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -ErrorAction SilentlyContinue |
+                       Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+
+        foreach ($root in ($anyRoots | Where-Object { $_ })) {
+            $nvcc = Join-Path $root "bin\nvcc.exe"
+            if (-not (Test-Path $nvcc)) { continue }
+            $reported = (& $nvcc --version 2>&1 | Select-String -Pattern 'release ([0-9]+\.[0-9]+)').Matches.Groups[1].Value
+            Write-Log ("WARNING: wrapper mode is using CUDA $reported at '$root' (wanted $Version). " +
+                       "No kernels are built here so the PTX ISA pin is not at stake, but a release " +
+                       "build on this machine will still fail until $Version is installed.")
+            return $root
+        }
+    }
+
+    throw ("No CUDA $Version toolkit found (looked in: $($candidates -join '; ')). " +
+           "Kernels MUST be built with $Version -- a newer nvcc emits a PTX ISA that older " +
+           "drivers reject (RH-98331). Install it, or point RHINO_CUDA_ROOT at it. " +
+           "No admin needed: extract " +
+           "https://conda.anaconda.org/nvidia/win-64/cuda-nvcc-$Version.140-0.tar.bz2 " +
+           "(plus cuda-cudart-dev- and cuda-cccl- of the same version) into one folder.")
+}
+
+function Assert-KernelPtxIsaVersion {
+    # Backstop for anyone who bypasses this script or hand-copies kernels: the ISA version
+    # is right there in the PTX header, so check it rather than trusting the build.
+    param([string]$LibDir, [string]$MaxIsaVersion)
+
+    $ptxFiles = @(Get-ChildItem -Path $LibDir -Filter "*.ptx" -File -ErrorAction SilentlyContinue)
+    if ($ptxFiles.Count -eq 0) {
+        Write-Log "No PTX in '$LibDir' to verify."
+        return
+    }
+
+    $max = [version]$MaxIsaVersion
+    foreach ($ptx in $ptxFiles) {
+        $line = Select-String -Path $ptx.FullName -Pattern '^\.version\s+([0-9]+\.[0-9]+)' | Select-Object -First 1
+        if (-not $line) { throw "No .version directive in '$($ptx.Name)'." }
+        $isa = [version]$line.Matches.Groups[1].Value
+        if ($isa -gt $max) {
+            throw ("'$($ptx.Name)' is PTX ISA $isa, max allowed is $max. Built with too new a " +
+                   "CUDA toolkit -- older drivers will fail with 'Unsupported PTX version' (RH-98331).")
+        }
+        Write-Log "PTX ISA OK: $($ptx.Name) = $isa"
+    }
+}
+
 $buildDirInput = if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build" }
 $buildDir = if ([System.IO.Path]::IsPathRooted($buildDirInput)) { [System.IO.Path]::GetFullPath($buildDirInput) } else { [System.IO.Path]::GetFullPath((Join-Path $scriptRoot $buildDirInput)) }
 $expectedBuildDir = [System.IO.Path]::GetFullPath((Join-Path $scriptRoot "build"))
@@ -126,12 +310,30 @@ $kernelDestinations = @(
 )
 
 $cmakeExe = if (Test-Path "C:\Tools\cmake329\bin\cmake.exe") { "C:\Tools\cmake329\bin\cmake.exe" } else { "cmake" }
-$optixRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+$optixDefaultRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+# OPTIX_ROOT_DIR only when it holds 7.6.0: Rhino 10 devs point it at OptiX 8 or newer.
+$optixRoot = @($env:OPTIX_ROOT_DIR, $optixDefaultRoot) | Where-Object {
+    $_ -and (Select-String -LiteralPath (Join-Path $_ "include\optix.h") -Pattern '^#define\s+OPTIX_VERSION\s+70600\b' -Quiet -ErrorAction SilentlyContinue)
+} | Select-Object -First 1
+if (-not $optixRoot) {
+    # CMake leaves OptiX out without a word when it finds no SDK.
+    [void]$guardErrors.Add("No OptiX SDK 7.6.0 at '$optixDefaultRoot' or OPTIX_ROOT_DIR ('$env:OPTIX_ROOT_DIR'). Without it ccycles.dll has no OptiX.")
+    $optixRoot = $optixDefaultRoot
+}
 # The nested cycles landing branch whose kernels the big_libs payload ships.
 $kernelLandingBranch = "rhino8_cycles35"
-$dpcppRoot = "..\lib\win64_vc15\dpcpp"
-$levelZeroRoot = "..\lib\win64_vc15\level-zero"
-$msvcRedistDir = "C:/Program Files (x86)/Microsoft Visual Studio/2019/Professional/VC/Redist/MSVC/14.29.30133"
+$dpcppRoot = ([System.IO.Path]::GetFullPath((Join-Path $libRoot "win64_vc15\dpcpp"))) -replace '\\', '/'
+$levelZeroRoot = ([System.IO.Path]::GetFullPath((Join-Path $libRoot "win64_vc15\level-zero"))) -replace '\\', '/'
+# nvcc stamps the PTX ISA version, and a driver refuses any PTX newer than it knows.
+# 12.2 => ISA 8.2 => back to driver r535. A 12.9 toolkit emits ISA 8.8, which needs r576
+# and breaks OptiX outright (no cubin fallback). That regression has shipped twice:
+# RH-87727, then RH-98331. Pinned explicitly because CMake would otherwise take nvcc from
+# CUDA_PATH/PATH, so building on a 12.9 box silently reintroduces it.
+$requiredCudaVersion = "12.2"
+$maxPtxIsaVersion = "8.2"
+$vsBuildEnv = Resolve-VsBuildEnv
+$vsGenerator = $vsBuildEnv.Generator
+$msvcRedistDir = $vsBuildEnv.RedistDir
 $windowsKitsDir = "C:/Program Files (x86)/Windows Kits/10"
 $rhinoBranchRoot = $branchInfo.BranchRoot
 $rhinoBranchName = $branchInfo.BranchName
@@ -139,6 +341,14 @@ $rhinoMajorVersion = $branchInfo.MajorVersion
 $dockerHostRoot = $rhinoBranchRoot -replace '\\', '/'
 $dockerContainerRoot = "/rhino/repo"
 $dockerVolume = "${dockerHostRoot}:$dockerContainerRoot"
+$dockerImage = "ubuntu-cycles-hip-build"
+$hipContainer = "cycles-hip-$PID"
+$hipLogPath = Join-Path $hipBuildDir "docker.log"
+# Half the cores for HIP: the Windows build runs alongside.
+$hipJobs = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 2))
+# Projects at once; each compiles its own files in parallel (/MP).
+$msbuildJobs = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 4))
+$script:hipProcess = $null
 
 $buildMode = $BuildType.ToLowerInvariant()
 
@@ -153,6 +363,7 @@ $buildConfig = switch ($buildMode) {
 
 $wrappersConfig = if ($buildMode -eq "hybrid") { "RelWithDebInfo" } else { $null }
 $isWrapperMode = ($buildMode -eq "wrapper")
+$processEnvBefore = $null
 $script:SvnRetryCount = 500
 $script:SvnRetryDelaySeconds = 1
 
@@ -310,6 +521,7 @@ function Copy-KernelArtifacts {
     foreach ($destination in $kernelDestinations) {
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
         Copy-Item -Path (Join-Path $installLibDir "*") -Destination $destination -Force
+        Assert-KernelPtxIsaVersion -LibDir $destination -MaxIsaVersion $maxPtxIsaVersion
     }
 }
 
@@ -514,64 +726,70 @@ function Promote-CcyclesPdbToInstall {
     Write-Log "ccycles.pdb not found in candidate configs ($($ConfigCandidates -join ', '))."
 }
 
-function Ensure-DockerReady {
+function Assert-DockerReady {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-        Write-Log "Docker CLI was not found. Skipping Docker HIP step."
-        return $false
+        throw "Docker was not found. The AMD (HIP) kernels are built in a Linux container."
     }
 
+    # A stopped daemon writes to stderr, which Stop would turn into an error before the start below.
+    $ErrorActionPreference = "Continue"
     & docker version *> $null
-    if ($LASTEXITCODE -eq 0) {
-        return $true
-    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "Starting Docker Desktop..."
+        & docker desktop start | Out-Host
 
-    Write-Log "Starting Docker Desktop..."
-    & docker desktop start | Out-Host
-
-    $deadline = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $deadline) {
-        & docker version *> $null
-        if ($LASTEXITCODE -eq 0) {
-            return $true
+        $deadline = (Get-Date).AddSeconds(120)
+        do {
+            Start-Sleep -Seconds 3
+            & docker version *> $null
+        } while ($LASTEXITCODE -ne 0 -and (Get-Date) -lt $deadline)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Docker did not become ready within two minutes; the AMD (HIP) kernels need it."
         }
-        Start-Sleep -Seconds 3
     }
-
-    Write-Log "Docker Desktop did not become ready. Skipping Docker HIP step."
-    return $false
+    Write-Log "Docker is ready."
 }
 
-function Run-DockerHipFlow {
-    Push-Location $scriptRoot
-    try {
-        & docker build -f DockerfileHIP -t ubuntu-cycles-hip-build . | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "Docker build failed with error code $LASTEXITCODE."
-            return $LASTEXITCODE
-        }
-
-        $dockerRunArgs = @("run")
-        try {
-            if ((-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected)) {
-                $dockerRunArgs += "-it"
-            }
-        }
-        catch {
-        }
-        $dockerRunArgs += @("-v", $dockerVolume, "ubuntu-cycles-hip-build")
-
-        & docker @dockerRunArgs | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "Docker run failed with error code $LASTEXITCODE."
-            return $LASTEXITCODE
-        }
-
-        Copy-KernelArtifacts
-        return 0
+# The HIP kernels build in Docker while the Windows build runs.
+function Start-DockerHipBuild {
+    # Piped: building from this folder would send gigabytes of build output as context.
+    Get-Content -LiteralPath (Join-Path $scriptRoot "DockerfileHIP") -Raw | & docker build -t $dockerImage - | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "docker build of the HIP image failed with code $LASTEXITCODE."
     }
-    finally {
-        Pop-Location
+
+    # Also capped by the Docker VM's memory (half the PC's by default): a HIP clang peaks near 1.2 GB.
+    $jobs = $hipJobs
+    $vmBytes = 0L
+    if ([long]::TryParse(((& docker info --format '{{.MemTotal}}' 2>$null) | Select-Object -First 1), [ref]$vmBytes) -and $vmBytes -gt 0) {
+        $jobs = [Math]::Max(1, [Math]::Min($jobs, [int][Math]::Floor($vmBytes / 1.5GB)))
     }
+
+    New-Item -ItemType Directory -Path $hipBuildDir -Force | Out-Null
+    $runArgs = "run --rm --name $hipContainer -e CYCLES_HIP_BUILD_JOBS=$jobs -v `"$dockerVolume`" $dockerImage"
+    $script:hipProcess = Start-Process -FilePath (Get-Command docker).Source -ArgumentList $runArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $hipLogPath -RedirectStandardError "$hipLogPath.err"
+    # Without the handle, ExitCode stays empty after the process ends.
+    $null = $script:hipProcess.Handle
+    Write-Log "HIP kernels: building in container $hipContainer, $jobs at a time; output in $hipLogPath."
+}
+
+function Wait-DockerHipBuild {
+    # In slices: one long WaitForExit() holds off Ctrl+C until the container is done.
+    while (-not $script:hipProcess.WaitForExit(2000)) { }
+    $hipExitCode = $script:hipProcess.ExitCode
+    $script:hipProcess = $null
+    Get-Content -LiteralPath $hipLogPath, "$hipLogPath.err" -ErrorAction SilentlyContinue | Out-Host
+    if ($hipExitCode -ne 0) {
+        throw "The HIP kernel build in Docker failed with code $hipExitCode; nothing was copied."
+    }
+}
+
+function Stop-DockerHipBuild {
+    $ErrorActionPreference = "Continue"
+    & docker rm -f $hipContainer *> $null
+    $null = $script:hipProcess.WaitForExit(30000)
+    $script:hipProcess = $null
 }
 
 $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -601,6 +819,16 @@ try {
         throw ($guardErrors -join " ")
     }
 
+    # Put back in finally: OPTIX_ROOT_DIR and the vcvars import below change this shell's environment.
+    $processEnvBefore = [Environment]::GetEnvironmentVariables('Process')
+    # FindOptiX prefers the environment's OPTIX_ROOT_DIR over -DOPTIX_ROOT_DIR.
+    $env:OPTIX_ROOT_DIR = $optixRoot
+    $cudaRoot = (Resolve-CudaToolkit -Version $requiredCudaVersion -AllowAnyVersion:$isWrapperMode) -replace '\\', '/'
+    if (-not $isWrapperMode) {
+        # Only kernel builds run nvcc, and only nvcc needs the older host toolset.
+        Import-CudaHostToolsetEnv -InstallPath $vsBuildEnv.InstallPath
+    }
+
     Invoke-TimedStage -Name "Ensure SVN Libraries" -Action {
         if (-not (Get-Command svn -ErrorAction SilentlyContinue)) {
             throw "svn was not found on PATH."
@@ -619,6 +847,10 @@ try {
             Assert-KernelTreeMatchesLanding
         }
     }
+    else {
+        # Before building: without Docker the payload would keep stale AMD kernels.
+        Invoke-TimedStage -Name "Check Docker" -Action { Assert-DockerReady }
+    }
 
     Invoke-TimedStage -Name "Clean Build Folders" -Action {
         Remove-DirectorySafe -Path $buildDir
@@ -628,9 +860,12 @@ try {
 
     Invoke-TimedStage -Name "Configure + Build ($buildMode)" -Action {
         $cmakeArgs = @(
+            "-S", $scriptRoot,
             "-B", $buildDir,
-            "-G", "Visual Studio 16 2019",
+            "-G", $vsGenerator,
             "-A", "x64",
+            # v142 (14.29) toolset: the bundled DPC++ (Clang 16) can't compile the VS2022 14.4x STL.
+            "-T", "v142",
             "-DWITH_CYCLES_ALEMBIC=OFF",
             "-DWITH_CYCLES_USD=OFF",
             "-DWITH_CYCLES_HYDRA_RENDER_DELEGATE=OFF",
@@ -646,6 +881,8 @@ try {
                 "-DWITH_CYCLES_DEVICE_OPTIX=ON",
                 "-DWITH_CYCLES_CUDA_BINARIES=OFF",
                 "-DOPTIX_ROOT_DIR=$optixRoot",
+                "-DCUDA_TOOLKIT_ROOT_DIR=$cudaRoot",
+                "-DCUDA_NVCC_EXECUTABLE=$cudaRoot/bin/nvcc.exe",
                 "-DWITH_CYCLES_DEVICE_HIP=ON",
                 "-DWITH_CYCLES_HIP_BINARIES=OFF",
                 "-DWITH_CYCLES_DEVICE_ONEAPI=ON",
@@ -656,11 +893,17 @@ try {
             $cmakeArgs += @(
                 "-DWITH_CYCLES_CUDA_BINARIES=ON",
                 "-DWITH_CYCLES_DEVICE_OPTIX=ON",
-                "-DCYCLES_CUDA_BINARIES_ARCH=sm_37;sm_50;sm_52;sm_60;sm_61;sm_70;sm_75;sm_86;compute_75",
+                "-DCYCLES_CUDA_BINARIES_ARCH=sm_50;sm_52;sm_60;sm_61;sm_70;sm_75;sm_86;compute_75",
                 "-DOPTIX_ROOT_DIR=$optixRoot",
+                "-DCUDA_TOOLKIT_ROOT_DIR=$cudaRoot",
+                "-DCUDA_NVCC_EXECUTABLE=$cudaRoot/bin/nvcc.exe",
                 "-DWITH_CYCLES_DEVICE_ONEAPI=ON",
                 "-DWITH_CYCLES_DEVICE_HIP=ON"
             )
+        }
+
+        if (-not $isWrapperMode) {
+            Start-DockerHipBuild
         }
 
         & $cmakeExe @cmakeArgs | Out-Host
@@ -671,7 +914,7 @@ try {
         Push-Location $buildDir
         try {
             $buildTarget = if ($isWrapperMode) { "ccycles" } else { "install" }
-            & $cmakeExe --build . --target $buildTarget --config $buildConfig | Out-Host
+            & $cmakeExe --build . --target $buildTarget --config $buildConfig --parallel $msbuildJobs | Out-Host
             $buildExitCode = $LASTEXITCODE
         }
         finally {
@@ -696,7 +939,7 @@ try {
         if ($wrappersConfig) {
             Push-Location $buildDir
             try {
-                & $cmakeExe --build . --target ccycles --config $wrappersConfig | Out-Host
+                & $cmakeExe --build . --target ccycles --config $wrappersConfig --parallel $msbuildJobs | Out-Host
                 $wrapperBuildExitCode = $LASTEXITCODE
             }
             finally {
@@ -716,6 +959,10 @@ try {
         }
         $pdbCandidates += $buildConfig
         Promote-CcyclesPdbToInstall -ConfigCandidates $pdbCandidates
+    }
+
+    if (-not $isWrapperMode) {
+        Invoke-TimedStage -Name "Wait for HIP Kernels" -Action { Wait-DockerHipBuild }
     }
 
     Invoke-TimedStage -Name "Update Version Info" -Action {
@@ -741,23 +988,6 @@ try {
         }
     }
 
-    Invoke-TimedStage -Name "Docker HIP Build" -Action {
-        if ($isWrapperMode) {
-            Write-Log "Skipping Docker HIP step in wrapper mode."
-            return
-        }
-
-        if (Ensure-DockerReady) {
-            $dockerExitCode = Run-DockerHipFlow
-            if ($dockerExitCode -ne 0) {
-                Write-Log "Docker step failed with code $dockerExitCode. Build outputs are already copied."
-            }
-        }
-        else {
-            Write-Log "Skipping Docker HIP step."
-        }
-    }
-
     $exitCode = 0
 }
 catch {
@@ -765,6 +995,12 @@ catch {
     $exitCode = 1
 }
 finally {
+    if ($script:hipProcess) {
+        Stop-DockerHipBuild
+    }
+    if ($processEnvBefore) {
+        Restore-ProcessEnvironment $processEnvBefore
+    }
     $overallSw.Stop()
 
     Write-Log ""

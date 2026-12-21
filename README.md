@@ -42,7 +42,7 @@ Ensure both the **Mac** and the **Windows** sections are completed.
    - Navigate to `RDK/cycles/cycles`.
    - Run the command `make update`.
 
-3. Go to `RDK/cycles/cycles` and run `make clean && make release`.
+3. Go to `RDK/cycles/cycles` and run `make clean && make release`. It also makes the dylib's rpaths portable (`fix-cycles-rpaths.sh`, RH-96549).
 
 4. Execute `cp -r install/* ../../../../../../big_libs/RhinoCycles/ccycles/osx/release/`.
 
