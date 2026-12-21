@@ -276,42 +276,61 @@ else {
     # never leaves a lib\windows_x64 that the next build takes as present. The next
     # build resumes a leftover staging folder, keeping the LFS files it already has.
     $libPartial = "$libModern.partial"
-    New-Item -ItemType Directory -Force -Path $libPartial | Out-Null
 
-    # Start-Process, as git's progress on stderr would stop this script under Stop.
-    function Invoke-LibGit([string[]]$GitArgs, [string]$Hint) {
-        $p = Start-Process -FilePath 'git' -ArgumentList $GitArgs -WorkingDirectory $libPartial `
-            -NoNewWindow -Wait -PassThru
-        if ($p.ExitCode -ne 0) {
-            throw "git $($GitArgs -join ' ') failed in '$libPartial' with exit code $($p.ExitCode).$Hint"
+    # Held exclusively for the whole fetch; Windows releases it when this process dies,
+    # however it dies. Holding it means no other build is fetching here.
+    $guardPath = "$libPartial.lock"
+    try { $guard = [System.IO.File]::Open($guardPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [System.IO.IOException] {
+        throw "Another build is fetching '$libPartial'. Run this again once it has finished."
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path $libPartial | Out-Null
+        # So git's lock files here are left by a killed fetch, and every resume would stop on them.
+        foreach ($lock in Get-ChildItem -LiteralPath (Join-Path $libPartial '.git') -Filter '*.lock' -File -ErrorAction SilentlyContinue) {
+            Write-Host "   removing $($lock.Name) left by an interrupted fetch" -ForegroundColor DarkYellow
+            Remove-Item -LiteralPath $lock.FullName -Force
+        }
+
+        # Start-Process, as git's progress on stderr would stop this script under Stop.
+        function Invoke-LibGit([string[]]$GitArgs, [string]$Hint) {
+            $p = Start-Process -FilePath 'git' -ArgumentList $GitArgs -WorkingDirectory $libPartial `
+                -NoNewWindow -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+                throw "git $($GitArgs -join ' ') failed in '$libPartial' with exit code $($p.ExitCode).$Hint"
+            }
+        }
+        $offline = " If $libUrl is unreachable, unpack the backup BUILDING.md lists under 'Library bundle' into lib\ and delete '$libPartial'."
+
+        Invoke-LibGit @('lfs', 'version') ' Git LFS is missing: run bootstrap.exe from the root of the Rhino repo.'
+        # Only the pinned commit, shallow: the full history is enormous. LFS files come with
+        # 'lfs pull', which shows progress, rather than with the checkout. Every step is safe
+        # to repeat in a resumed folder.
+        Invoke-LibGit @('init', '-q')
+        Invoke-LibGit @('config', 'remote.origin.url', $libUrl)
+        Invoke-LibGit @('lfs', 'install', '--local')
+        Invoke-LibGit @('fetch', '--depth', '1', 'origin', $libCommit) $offline
+        $env:GIT_LFS_SKIP_SMUDGE = '1'
+        try { Invoke-LibGit @('checkout', '-q', 'FETCH_HEAD') }
+        finally { Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue }
+        Invoke-LibGit @('lfs', 'pull') $offline
+        # An empty lib\windows_x64 (an unpopulated former submodule) is in the way; no
+        # -Recurse, so nothing that has content is ever deleted here.
+        if (Test-Path -LiteralPath $libModern) { Remove-Item -LiteralPath $libModern -Force }
+        # Antivirus scanning the fresh files can block renaming the folder for a while.
+        for ($try = 1; ; $try++) {
+            try { Rename-Item -LiteralPath $libPartial -NewName (Split-Path -Leaf $libModern) -ErrorAction Stop; break }
+            catch {
+                if ($try -ge 30) {
+                    throw "Could not rename '$libPartial' to '$libModern': $($_.Exception.Message) Rename it by hand once nothing holds it open."
+                }
+                Start-Sleep -Seconds 2
+            }
         }
     }
-    $offline = " If $libUrl is unreachable, unpack the backup BUILDING.md lists under 'Library bundle' into lib\ and delete '$libPartial'."
-
-    Invoke-LibGit @('lfs', 'version') ' Git LFS is missing: run bootstrap.exe from the root of the Rhino repo.'
-    # Only the pinned commit, shallow: the full history is enormous. LFS files come with
-    # 'lfs pull', which shows progress, rather than with the checkout. Every step is safe
-    # to repeat in a resumed folder.
-    Invoke-LibGit @('init', '-q')
-    Invoke-LibGit @('config', 'remote.origin.url', $libUrl)
-    Invoke-LibGit @('lfs', 'install', '--local')
-    Invoke-LibGit @('fetch', '--depth', '1', 'origin', $libCommit) $offline
-    $env:GIT_LFS_SKIP_SMUDGE = '1'
-    try { Invoke-LibGit @('checkout', '-q', 'FETCH_HEAD') }
-    finally { Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue }
-    Invoke-LibGit @('lfs', 'pull') $offline
-    # An empty lib\windows_x64 (an unpopulated former submodule) is in the way; no
-    # -Recurse, so nothing that has content is ever deleted here.
-    if (Test-Path -LiteralPath $libModern) { Remove-Item -LiteralPath $libModern -Force }
-    # Antivirus scanning the fresh files can block renaming the folder for a while.
-    for ($try = 1; ; $try++) {
-        try { Rename-Item -LiteralPath $libPartial -NewName (Split-Path -Leaf $libModern) -ErrorAction Stop; break }
-        catch {
-            if ($try -ge 30) {
-                throw "Could not rename '$libPartial' to '$libModern': $($_.Exception.Message) Rename it by hand once nothing holds it open."
-            }
-            Start-Sleep -Seconds 2
-        }
+    finally {
+        $guard.Dispose()
+        Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
     }
 }
 

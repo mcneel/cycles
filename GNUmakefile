@@ -60,6 +60,7 @@ MAC_LIB_DIR:=lib/macos_arm64
 BIG_LIBS:=../../../../../big_libs/RhinoCycles/ccycles/osx/release
 
 # Fetch only the commit lib_pins.txt pins, shallow: the full history is enormous.
+# Lock files a killed git left behind are removed first, or every rerun would stop on them.
 deps:
 	@if [ -d "$(MAC_LIB_DIR)/tbb" ]; then \
 		echo "deps: $(MAC_LIB_DIR) already present"; \
@@ -73,6 +74,7 @@ deps:
 			git -C "$(MAC_LIB_DIR)" init -q .; \
 			git -C "$(MAC_LIB_DIR)" remote add origin $$url; \
 		fi; \
+		rm -f "$(MAC_LIB_DIR)"/.git/*.lock; \
 		git -C "$(MAC_LIB_DIR)" fetch --depth 1 origin $$sha; \
 		git -C "$(MAC_LIB_DIR)" checkout -q FETCH_HEAD; \
 	fi
