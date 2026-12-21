@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2011-2022 Blender Foundation
 
+# Visual Studio: run a target's kernel commands at once, e.g. one nvcc per CUDA architecture.
+# Here, not globally: FindCUDA refuses it.
+if(POLICY CMP0147)
+  cmake_policy(SET CMP0147 NEW)
+endif()
+
 remove_extra_strict_flags()
 
 set(INC

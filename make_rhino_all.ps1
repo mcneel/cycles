@@ -193,6 +193,23 @@ function Import-CudaHostToolsetEnv {
     Write-Log "nvcc host toolset pinned to MSVC $env:VCToolsVersion (<= $MaxToolsetVersion, so its STL accepts CUDA $requiredCudaVersion)."
 }
 
+function Restore-ProcessEnvironment {
+    # Undo the build's environment changes, or a later build in this shell gets its MSVC toolset and PATH.
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Saved)
+
+    $savedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Saved.Keys) { [void]$savedNames.Add([string]$name) }
+    # Env: rather than [Environment]: PowerShell's own view of a deleted variable can lag otherwise.
+    foreach ($item in @(Get-ChildItem Env:)) {
+        if (-not $savedNames.Contains($item.Name)) {
+            Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($entry in $Saved.GetEnumerator()) {
+        Set-Item -LiteralPath "Env:$($entry.Key)" -Value ([string]$entry.Value)
+    }
+}
+
 function Resolve-CudaToolkit {
     # Deliberately does NOT consult PATH or CUDA_PATH -- drifting to whatever toolkit the
     # machine happens to have is the bug this guards against. Set RHINO_CUDA_ROOT to
@@ -294,7 +311,16 @@ $kernelDestinations = @(
 )
 
 $cmakeExe = if (Test-Path "C:\Tools\cmake329\bin\cmake.exe") { "C:\Tools\cmake329\bin\cmake.exe" } else { "cmake" }
-$optixRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+$optixDefaultRoot = "C:\ProgramData\NVIDIA Corporation\OptiX SDK 7.6.0"
+# OPTIX_ROOT_DIR only when it holds 7.6.0: Rhino 10 devs point it at OptiX 8 or newer.
+$optixRoot = @($env:OPTIX_ROOT_DIR, $optixDefaultRoot) | Where-Object {
+    $_ -and (Select-String -LiteralPath (Join-Path $_ "include\optix.h") -Pattern '^#define\s+OPTIX_VERSION\s+70600\b' -Quiet -ErrorAction SilentlyContinue)
+} | Select-Object -First 1
+if (-not $optixRoot) {
+    # CMake leaves OptiX out without a word when it finds no SDK.
+    [void]$guardErrors.Add("No OptiX SDK 7.6.0 at '$optixDefaultRoot' or OPTIX_ROOT_DIR ('$env:OPTIX_ROOT_DIR'). Without it ccycles.dll has no OptiX.")
+    $optixRoot = $optixDefaultRoot
+}
 # The nested cycles landing branch whose kernels the big_libs payload ships.
 $kernelLandingBranch = "rhino-9.x"
 
@@ -318,6 +344,14 @@ $rhinoMajorVersion = $branchInfo.MajorVersion
 $dockerHostRoot = $rhinoBranchRoot -replace '\\', '/'
 $dockerContainerRoot = "/rhino/repo"
 $dockerVolume = "${dockerHostRoot}:$dockerContainerRoot"
+$dockerImage = "ubuntu-cycles-hip-build"
+$hipContainer = "cycles-hip-$PID"
+$hipLogPath = Join-Path $hipBuildDir "docker.log"
+# Half the cores for HIP: the Windows build runs alongside.
+$hipJobs = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 2))
+# Projects at once; each compiles its own files in parallel (/MP).
+$msbuildJobs = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 4))
+$script:hipProcess = $null
 
 $buildMode = $BuildType.ToLowerInvariant()
 
@@ -331,11 +365,7 @@ $wrappersConfig = if ($buildMode -eq "release") { "RelWithDebInfo" } else { $nul
 $isWrapperMode = ($buildMode -eq "wrapper")
 # Resolved here, not with the other roots above, because how strict we can be about the
 # toolkit version depends on whether this build actually compiles kernels.
-$cudaRoot = (Resolve-CudaToolkit -Version $requiredCudaVersion -AllowAnyVersion:$isWrapperMode) -replace '\\', '/'
-if (-not $isWrapperMode) {
-    # Only kernel builds run nvcc, and only nvcc needs the older host toolset.
-    Import-CudaHostToolsetEnv -InstallPath $vsBuildEnv.InstallPath
-}
+$processEnvBefore = $null
 $script:SvnRetryCount = 500
 $script:SvnRetryDelaySeconds = 1
 
@@ -559,8 +589,8 @@ function Copy-AllOutputs {
     }
 
     Copy-PrimaryBinaries
-    # CUDA cubins and the OptiX/compute PTX all come from this Windows build.
-    Copy-KernelArtifacts -PurgePatterns @("kernel_sm_*.cubin", "kernel_*.ptx")
+    # CUDA cubins and the OptiX/compute PTX come from the Windows build, the HIP fatbins from Docker.
+    Copy-KernelArtifacts -PurgePatterns @("kernel_sm_*.cubin", "kernel_*.ptx", "kernel_gfx*.fatbin")
     Copy-KernelSources
 }
 
@@ -757,65 +787,70 @@ function Promote-CcyclesPdbToInstall {
     Write-Log "ccycles.pdb not found in candidate configs ($($ConfigCandidates -join ', '))."
 }
 
-function Ensure-DockerReady {
+function Assert-DockerReady {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-        Write-Log "Docker CLI was not found. Skipping Docker HIP step."
-        return $false
+        throw "Docker was not found. The AMD (HIP) kernels are built in a Linux container."
     }
 
+    # A stopped daemon writes to stderr, which Stop would turn into an error before the start below.
+    $ErrorActionPreference = "Continue"
     & docker version *> $null
-    if ($LASTEXITCODE -eq 0) {
-        return $true
-    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "Starting Docker Desktop..."
+        & docker desktop start | Out-Host
 
-    Write-Log "Starting Docker Desktop..."
-    & docker desktop start | Out-Host
-
-    $deadline = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $deadline) {
-        & docker version *> $null
-        if ($LASTEXITCODE -eq 0) {
-            return $true
+        $deadline = (Get-Date).AddSeconds(120)
+        do {
+            Start-Sleep -Seconds 3
+            & docker version *> $null
+        } while ($LASTEXITCODE -ne 0 -and (Get-Date) -lt $deadline)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Docker did not become ready within two minutes; the AMD (HIP) kernels need it."
         }
-        Start-Sleep -Seconds 3
     }
-
-    Write-Log "Docker Desktop did not become ready. Skipping Docker HIP step."
-    return $false
+    Write-Log "Docker is ready."
 }
 
-function Run-DockerHipFlow {
-    Push-Location $scriptRoot
-    try {
-        & docker build -f DockerfileHIP -t ubuntu-cycles-hip-build . | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "Docker build failed with error code $LASTEXITCODE."
-            return $LASTEXITCODE
-        }
-
-        $dockerRunArgs = @("run")
-        try {
-            if ((-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected)) {
-                $dockerRunArgs += "-it"
-            }
-        }
-        catch {
-        }
-        $dockerRunArgs += @("-v", $dockerVolume, "ubuntu-cycles-hip-build")
-
-        & docker @dockerRunArgs | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            Write-Log "Docker run failed with error code $LASTEXITCODE."
-            return $LASTEXITCODE
-        }
-
-        # Only the Docker stage builds HIP fatbins, so only it may purge them.
-        Copy-KernelArtifacts -PurgePatterns @("kernel_gfx*.fatbin")
-        return 0
+# The HIP kernels build in Docker while the Windows build runs.
+function Start-DockerHipBuild {
+    # Piped: building from this folder would send gigabytes of build output as context.
+    Get-Content -LiteralPath (Join-Path $scriptRoot "DockerfileHIP") -Raw | & docker build -t $dockerImage - | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "docker build of the HIP image failed with code $LASTEXITCODE."
     }
-    finally {
-        Pop-Location
+
+    # Also capped by the Docker VM's memory (half the PC's by default): a HIP clang peaks near 1.2 GB.
+    $jobs = $hipJobs
+    $vmBytes = 0L
+    if ([long]::TryParse(((& docker info --format '{{.MemTotal}}' 2>$null) | Select-Object -First 1), [ref]$vmBytes) -and $vmBytes -gt 0) {
+        $jobs = [Math]::Max(1, [Math]::Min($jobs, [int][Math]::Floor($vmBytes / 1.5GB)))
     }
+
+    New-Item -ItemType Directory -Path $hipBuildDir -Force | Out-Null
+    $runArgs = "run --rm --name $hipContainer -e CYCLES_HIP_BUILD_JOBS=$jobs -v `"$dockerVolume`" $dockerImage"
+    $script:hipProcess = Start-Process -FilePath (Get-Command docker).Source -ArgumentList $runArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $hipLogPath -RedirectStandardError "$hipLogPath.err"
+    # Without the handle, ExitCode stays empty after the process ends.
+    $null = $script:hipProcess.Handle
+    Write-Log "HIP kernels: building in container $hipContainer, $jobs at a time; output in $hipLogPath."
+}
+
+function Wait-DockerHipBuild {
+    # In slices: one long WaitForExit() holds off Ctrl+C until the container is done.
+    while (-not $script:hipProcess.WaitForExit(2000)) { }
+    $hipExitCode = $script:hipProcess.ExitCode
+    $script:hipProcess = $null
+    Get-Content -LiteralPath $hipLogPath, "$hipLogPath.err" -ErrorAction SilentlyContinue | Out-Host
+    if ($hipExitCode -ne 0) {
+        throw "The HIP kernel build in Docker failed with code $hipExitCode; nothing was copied."
+    }
+}
+
+function Stop-DockerHipBuild {
+    $ErrorActionPreference = "Continue"
+    & docker rm -f $hipContainer *> $null
+    $null = $script:hipProcess.WaitForExit(30000)
+    $script:hipProcess = $null
 }
 
 $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -847,6 +882,16 @@ try {
         throw ($guardErrors -join " ")
     }
 
+    # Put back in finally: OPTIX_ROOT_DIR and the vcvars import below change this shell's environment.
+    $processEnvBefore = [Environment]::GetEnvironmentVariables('Process')
+    # FindOptiX prefers the environment's OPTIX_ROOT_DIR over -DOPTIX_ROOT_DIR.
+    $env:OPTIX_ROOT_DIR = $optixRoot
+    $cudaRoot = (Resolve-CudaToolkit -Version $requiredCudaVersion -AllowAnyVersion:$isWrapperMode) -replace '\\', '/'
+    if (-not $isWrapperMode) {
+        # Only kernel builds run nvcc, and only nvcc needs the older host toolset.
+        Import-CudaHostToolsetEnv -InstallPath $vsBuildEnv.InstallPath
+    }
+
     Invoke-TimedStage -Name "Ensure SVN Libraries" -Action {
         if (-not (Get-Command svn -ErrorAction SilentlyContinue)) {
             throw "svn was not found on PATH."
@@ -864,6 +909,10 @@ try {
             Assert-KernelSourceUnchanged
             Assert-KernelTreeMatchesLanding
         }
+    }
+    else {
+        # Before building: without Docker the payload would keep stale AMD kernels.
+        Invoke-TimedStage -Name "Check Docker" -Action { Assert-DockerReady }
     }
 
     Invoke-TimedStage -Name "Clean Build Folders" -Action {
@@ -922,6 +971,10 @@ try {
             )
         }
 
+        if (-not $isWrapperMode) {
+            Start-DockerHipBuild
+        }
+
         & $cmakeExe @cmakeArgs | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw "CMake configure failed with code $LASTEXITCODE."
@@ -930,7 +983,7 @@ try {
         Push-Location $buildDir
         try {
             $buildTarget = if ($isWrapperMode) { "ccycles" } else { "install" }
-            & $cmakeExe --build . --target $buildTarget --config $buildConfig | Out-Host
+            & $cmakeExe --build . --target $buildTarget --config $buildConfig --parallel $msbuildJobs | Out-Host
             $buildExitCode = $LASTEXITCODE
         }
         finally {
@@ -956,7 +1009,7 @@ try {
         if ($wrappersConfig) {
             Push-Location $buildDir
             try {
-                & $cmakeExe --build . --target ccycles --config $wrappersConfig | Out-Host
+                & $cmakeExe --build . --target ccycles --config $wrappersConfig --parallel $msbuildJobs | Out-Host
                 $wrapperBuildExitCode = $LASTEXITCODE
             }
             finally {
@@ -976,6 +1029,10 @@ try {
         }
         $pdbCandidates += $buildConfig
         Promote-CcyclesPdbToInstall -ConfigCandidates $pdbCandidates
+    }
+
+    if (-not $isWrapperMode) {
+        Invoke-TimedStage -Name "Wait for HIP Kernels" -Action { Wait-DockerHipBuild }
     }
 
     Invoke-TimedStage -Name "Update Version Info" -Action {
@@ -1003,20 +1060,6 @@ try {
         }
     }
 
-    if (-not $isWrapperMode) {
-        Invoke-TimedStage -Name "Docker HIP Build" -Action {
-            if (Ensure-DockerReady) {
-                $dockerExitCode = Run-DockerHipFlow
-                if ($dockerExitCode -ne 0) {
-                    Write-Log "Docker step failed with code $dockerExitCode. Build outputs are already copied."
-                }
-            }
-            else {
-                Write-Log "Skipping Docker HIP step."
-            }
-        }
-    }
-
     $exitCode = 0
 }
 catch {
@@ -1024,6 +1067,12 @@ catch {
     $exitCode = 1
 }
 finally {
+    if ($script:hipProcess) {
+        Stop-DockerHipBuild
+    }
+    if ($processEnvBefore) {
+        Restore-ProcessEnvironment $processEnvBefore
+    }
     $overallSw.Stop()
 
     Write-Log ""
