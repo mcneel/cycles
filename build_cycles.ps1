@@ -724,7 +724,12 @@ $cmakeArgs = @(
 
 # CYCLES_NATIVE_ONLY=1 builds the CPU kernel for this machine only, not every SIMD variant:
 # much faster kernel iteration, but not portable. Changing it forces one full rebuild.
-if ($env:CYCLES_NATIVE_ONLY -eq '1') {
+# Never for a payload (-AllArches): it ships to every CPU.
+if ($env:CYCLES_NATIVE_ONLY -eq '1' -and $AllArches) {
+    Write-Warning 'CYCLES_NATIVE_ONLY=1 is ignored: a payload build needs every CPU kernel variant.'
+    $cmakeArgs += '-DWITH_CYCLES_NATIVE_ONLY=OFF'
+}
+elseif ($env:CYCLES_NATIVE_ONLY -eq '1') {
     Write-Host 'CYCLES_NATIVE_ONLY=1: building only this machine CPU architecture'
     $cmakeArgs += '-DWITH_CYCLES_NATIVE_ONLY=ON'
 }
@@ -735,6 +740,8 @@ else {
 if ($Generator -eq 'ninja') {
     # Ninja rejects -A; the x64 developer shell already put the right cl.exe on PATH.
     $cmakeArgs += "-DCMAKE_MAKE_PROGRAM=$(ConvertTo-CMakePath $ninjaExe)"
+    # Upstream chains the GPU backends (CUDA, then OptiX, HIP, oneAPI); -Jobs already caps memory.
+    $cmakeArgs += '-DWITH_CYCLES_PARALLEL_DEVICE_KERNEL_BUILD=ON'
 }
 else {
     $cmakeArgs += '-A', 'x64'
@@ -744,7 +751,8 @@ else {
 # earlier configure enabled.
 
 if ($deviceOptix) {
-    $cmakeArgs += '-DWITH_CYCLES_DEVICE_OPTIX=ON', "-DOPTIX_ROOT_DIR=$(ConvertTo-CMakePath $optixPath)"
+    # FindOptiX caches its find_path result and ignores a new root, so it is found again.
+    $cmakeArgs += '-DWITH_CYCLES_DEVICE_OPTIX=ON', '-UOPTIX_INCLUDE_DIR', "-DOPTIX_ROOT_DIR=$(ConvertTo-CMakePath $optixPath)"
 } else {
     $cmakeArgs += '-DWITH_CYCLES_DEVICE_OPTIX=OFF'
 }

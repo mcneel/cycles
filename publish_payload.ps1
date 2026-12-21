@@ -421,6 +421,22 @@ if ($Configuration -eq 'Debug') {
 
 Write-Step "Checking DLL versions against big_libs HEAD"
 
+# The UCRT comes from this PC's Windows SDK, which can be older than the committed payload's.
+# It is Microsoft's redistributable, so keep the newer committed copy rather than go down.
+$keptUcrt = [System.Collections.Generic.List[string]]::new()
+foreach ($dll in Get-ChildItem -LiteralPath $payloadDir -File -Filter '*.dll' |
+         Where-Object { $_.Name -eq 'ucrtbase.dll' -or $_.Name -like 'api-ms-win-*.dll' }) {
+    $committed = Get-CommittedPayloadFile $bigLibs $dll.Name
+    if (-not $committed -or -not $committed.Object) { continue }
+    $old = Get-CyclesDllVersion $committed.Object
+    $new = Get-CyclesDllVersion $dll.FullName
+    if ($old -and $new -and $new -lt $old) {
+        Copy-Item -LiteralPath $committed.Object -Destination $dll.FullName -Force
+        $keptUcrt.Add($dll.Name)
+    }
+}
+if ($keptUcrt.Count) { Write-Warn 'UCRT' ("kept the committed copy of {0} DLLs; this Windows SDK's are older" -f $keptUcrt.Count) }
+
 $restoreHint = ("To put the committed payload back: " +
     "git -C `"$bigLibs`" restore --source=HEAD --staged --worktree -- RhinoCycles/ccycles/win/release, " +
     "then git -C `"$bigLibs`" clean -fd -- RhinoCycles/ccycles/win/release for files the build added.")

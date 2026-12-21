@@ -368,11 +368,20 @@ endif()
 # -----------------------------------------------------------------------------
 # Create module with headers common for all compute backends.
 
+# Rhino: the GPU kernel commands depend on INTERFACE_SOURCES, and the kernels include util
+# headers too. Absolute and without "..", as the dependency paths are.
+set(_cycles_kernel_util_headers)
+foreach(_header ${SRC_UTIL_HEADERS})
+  get_filename_component(_header ${_header} ABSOLUTE)
+  list(APPEND _cycles_kernel_util_headers ${_header})
+endforeach()
+
 add_library(cycles_kernel INTERFACE)
 target_sources(cycles_kernel INTERFACE
   ${SRC_KERNEL_HEADERS}
   ${SRC_KERNEL_DEVICE_GPU_HEADERS}
   ${SRC_KERNEL_UTIL_HEADERS}
+  ${_cycles_kernel_util_headers}
 )
 
 source_group("bake" FILES ${SRC_KERNEL_BAKE_HEADERS})
