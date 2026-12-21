@@ -342,9 +342,7 @@ float LightTree::min_split_saoh(const BoundBox &centroid_bbox,
        * where the centroid box is split into equal partitions. */
       int bucket_idx = LightTreeBucketInfo::num_buckets *
                        (prim.centroid[dim] - centroid_bbox.min[dim]) * inv_extent;
-      if (bucket_idx == LightTreeBucketInfo::num_buckets) {
-        bucket_idx = LightTreeBucketInfo::num_buckets - 1;
-      }
+      bucket_idx = clamp(bucket_idx, 0, LightTreeBucketInfo::num_buckets - 1);
 
       buckets[bucket_idx].count++;
       buckets[bucket_idx].energy += prim.energy;
