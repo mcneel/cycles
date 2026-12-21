@@ -134,7 +134,8 @@ bool ShaderCache::running = true;
 
 const int MAX_POSSIBLE_GPUS_ON_SYSTEM = 8;
 using DeviceShaderCache = std::pair<id<MTLDevice>, unique_ptr<ShaderCache>>;
-int g_shaderCacheCount = 0;
+/* Only counts entries that are fully created, so readers need no lock. */
+std::atomic_int g_shaderCacheCount = 0;
 DeviceShaderCache g_shaderCache[MAX_POSSIBLE_GPUS_ON_SYSTEM];
 
 ShaderCache *get_shader_cache(id<MTLDevice> mtlDevice)
@@ -145,14 +146,21 @@ ShaderCache *get_shader_cache(id<MTLDevice> mtlDevice)
     }
   }
 
-  static thread_mutex g_shaderCacheCountMutex;
-  g_shaderCacheCountMutex.lock();
-  int index = g_shaderCacheCount++;
-  g_shaderCacheCountMutex.unlock();
+  static thread_mutex g_shaderCacheMutex;
+  thread_scoped_lock lock(g_shaderCacheMutex);
+
+  /* Another thread may have created it while we waited. */
+  const int index = g_shaderCacheCount;
+  for (int i = 0; i < index; i++) {
+    if (g_shaderCache[i].first == mtlDevice) {
+      return g_shaderCache[i].second.get();
+    }
+  }
 
   assert(index < MAX_POSSIBLE_GPUS_ON_SYSTEM);
   g_shaderCache[index].first = mtlDevice;
   g_shaderCache[index].second = make_unique<ShaderCache>(mtlDevice);
+  g_shaderCacheCount = index + 1;
   return g_shaderCache[index].second.get();
 }
 
