@@ -165,6 +165,12 @@ bool Light::has_contribution(Scene *scene)
   if (light_type == LIGHT_BACKGROUND) {
     return true;
   }
+  /* Non-finite lights break the light tree build and its sampling. */
+  if (!isfinite_safe(strength) || !isfinite_safe(co) || !isfinite_safe(dir) ||
+      !isfinite_safe(axisu) || !isfinite_safe(axisv) || !isfinite_safe(size) ||
+      !isfinite_safe(sizeu) || !isfinite_safe(sizev)) {
+    return false;
+  }
 
   const Shader *effective_shader = (shader) ? shader : scene->default_light;
   return !is_zero(effective_shader->emission_estimate);
