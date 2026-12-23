@@ -13,6 +13,8 @@
 #include "scene/stats.h"
 #include "scene/tables.h"
 
+#include "session/buffers.h"
+
 #include "util/algorithm.h"
 #include "util/foreach.h"
 #include "util/math.h"
@@ -482,10 +484,21 @@ void Film::update_passes(Scene *scene, bool add_sample_count_pass)
   const ObjectManager *object_manager = scene->object_manager;
   Integrator *integrator = scene->integrator;
 
-  if (!is_modified() && !object_manager->need_update() && !integrator->is_modified() &&
-      !background->is_modified()) {
-    return;
-  }
+  /* A scene update can clear these flags before the reset that calls this, so the passes are
+   * always rebuilt and compared with the previous ones. */
+  const bool need_update = is_modified() || object_manager->need_update() ||
+                           integrator->is_modified() || background->is_modified();
+
+  auto get_buffer_passes = [scene]() {
+    vector<BufferPass> buffer_passes;
+    for (const Pass *pass : scene->passes) {
+      buffer_passes.emplace_back(pass);
+    }
+    return buffer_passes;
+  };
+  const vector<BufferPass> prev_passes = get_buffer_passes();
+  const bool prev_have_shadow_catcher_pass = Pass::contains(scene->passes,
+                                                            PASS_SHADOW_CATCHER_MATTE);
 
   /* Remove auto generated passes and recreate them. */
   remove_auto_passes(scene);
@@ -583,10 +596,15 @@ void Film::update_passes(Scene *scene, bool add_sample_count_pass)
   /* Remove duplicates and initialize internal pass info. */
   finalize_passes(scene, use_denoise);
 
+  if (!need_update && get_buffer_passes() == prev_passes) {
+    return;
+  }
+
   /* Flush scene updates. */
   const bool have_uv_pass = Pass::contains(scene->passes, PASS_UV);
   const bool have_motion_pass = Pass::contains(scene->passes, PASS_MOTION);
   const bool have_ao_pass = Pass::contains(scene->passes, PASS_AO);
+  const bool have_shadow_catcher_pass = Pass::contains(scene->passes, PASS_SHADOW_CATCHER_MATTE);
 
   if (have_uv_pass != prev_have_uv_pass) {
     scene->geometry_manager->tag_update(scene, GeometryManager::UV_PASS_NEEDED);
@@ -598,6 +616,10 @@ void Film::update_passes(Scene *scene, bool add_sample_count_pass)
   }
   if (have_ao_pass != prev_have_ao_pass) {
     scene->integrator->tag_update(scene, Integrator::AO_PASS_MODIFIED);
+  }
+  if (have_shadow_catcher_pass != prev_have_shadow_catcher_pass) {
+    /* The integrator enables the shadow catcher only once its passes exist. */
+    integrator->tag_modified();
   }
 
   prev_have_uv_pass = have_uv_pass;

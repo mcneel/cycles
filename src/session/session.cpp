@@ -331,7 +331,12 @@ RenderWork Session::run_update_for_next_iteration()
 
   /* Update adaptive sampling. */
   {
-    const AdaptiveSampling adaptive_sampling = scene->integrator->get_adaptive_sampling();
+    AdaptiveSampling adaptive_sampling = scene->integrator->get_adaptive_sampling();
+    /* Its passes are only added at the next reset. */
+    if (buffer_params_.get_pass_offset(PASS_ADAPTIVE_AUX_BUFFER) == PASS_UNUSED ||
+        buffer_params_.get_pass_offset(PASS_SAMPLE_COUNT) == PASS_UNUSED) {
+      adaptive_sampling.use = false;
+    }
     path_trace_->set_adaptive_sampling(adaptive_sampling);
   }
 

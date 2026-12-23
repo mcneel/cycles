@@ -283,7 +283,8 @@ void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
 
   kfilm_convert->use_approximate_shadow_catcher = pass_access_info_.use_approximate_shadow_catcher;
   kfilm_convert->use_approximate_shadow_catcher_background =
-      pass_access_info_.use_approximate_shadow_catcher_background;
+      pass_access_info_.use_approximate_shadow_catcher_background &&
+      kfilm_convert->pass_background != PASS_UNUSED;
   kfilm_convert->show_active_pixels = pass_access_info_.show_active_pixels;
 
   kfilm_convert->num_components = destination.num_components;

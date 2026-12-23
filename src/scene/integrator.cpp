@@ -300,7 +300,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     dscene->sample_pattern_lut.copy_to_device();
   }
 
-  kintegrator->has_shadow_catcher = scene->has_shadow_catcher();
+  /* The shadow catcher passes are only added at the next reset. */
+  kintegrator->has_shadow_catcher = scene->has_shadow_catcher() &&
+                                    Pass::contains(scene->passes, PASS_SHADOW_CATCHER_MATTE);
 
   dscene->sample_pattern_lut.clear_modified();
   clear_modified();
