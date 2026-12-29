@@ -575,6 +575,11 @@ void ShaderManager::device_update_pre(Device * /*device*/,
   for (Shader *shader : scene->shaders) {
     if (shader->is_modified()) {
       ShaderNode *output = shader->graph->output();
+      /* The C API builds graphs node by node after set_graph(), so set_graph() never saw the
+       * volume link. Look again before finalize() can optimize it away. */
+      if (!shader->graph->finalized) {
+        shader->has_volume_connected = output->input("Volume")->link != nullptr;
+      }
       shader->has_bump_from_displacement = (shader->get_displacement_method() != DISPLACE_TRUE) &&
                                            output->input("Surface")->link &&
                                            output->input("Displacement")->link;

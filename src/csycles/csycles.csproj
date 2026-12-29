@@ -103,6 +103,7 @@
     <Compile Include="ShaderNodes\BrightnessContrastNode.cs" />
     <Compile Include="ShaderNodes\AnisotropicBsdfNode.cs" />
     <Compile Include="ShaderNodes\AbsorptionVolumeNode.cs" />
+    <Compile Include="ShaderNodes\VolumeCoefficientsNode.cs" />
     <Compile Include="ShaderNodes\CameraDataNode.cs" />
     <Compile Include="ShaderNodes\DisplacementNode.cs" />
     <Compile Include="ShaderNodes\RhinoBlendTextureNode.cs" />
